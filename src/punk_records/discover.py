@@ -81,6 +81,20 @@ FORBIDDEN_SEGMENTS = {".git", ".hg", ".svn", ".."}
 BACKUP_SUFFIX = ".punk-bak"
 TRASH = ".trash"
 
+# Skill, command and agent folders (in .claude/, and in Xcode's ClaudeAgentConfig/) are taken whole,
+# scripts and data included, but never a dotfile or anything in a dot-folder inside them: that is where
+# `.env` files and credentials end up (#62).
+TOOL_DIRS = {"skills", "commands", "agents"}
+TOOL_PARENTS = {".claude", "ClaudeAgentConfig"}
+SKIPPED_DOTFILE = "a dotfile in a skill, command or agent folder (.env, credentials, ...); not synced"
+
+
+def _tool_dotfile(parts: tuple[str, ...]) -> bool:
+    for i in range(1, len(parts) - 1):
+        if parts[i] in TOOL_DIRS and parts[i - 1] in TOOL_PARENTS:
+            return any(x.startswith(".") for x in parts[i + 1:])
+    return False
+
 MAX_BYTES = 1_000_000
 
 # Claude Code's auto memory for a project lives outside it, in
@@ -137,7 +151,7 @@ def never_memory(rel: str, config: dict | None = None) -> bool:
     `exclude`. Unlike "not matched by a pattern", these are safe reasons to drop a file from the store,
     since a newer punk with more patterns still agrees."""
     p = PurePosixPath(rel)
-    if p.name.endswith(BACKUP_SUFFIX) or TRASH in p.parts[:-1]:
+    if p.name.endswith(BACKUP_SUFFIX) or TRASH in p.parts[:-1] or _tool_dotfile(p.parts):
         return True
     return any(fnmatch.fnmatch(rel, pat) for pat in (config or {}).get("exclude", []))
 
@@ -262,6 +276,9 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
             return
         if full.is_file() and is_memory_path(rel, kind, config) and _is_text(full):
             found.add(rel)
+        elif (full.is_file() and _tool_dotfile(PurePosixPath(rel).parts) and TRASH not in rel.split("/")
+              and not any(fnmatch.fnmatch(rel, pat) for pat in config.get("exclude", []))):
+            warnings.add((rel, SKIPPED_DOTFILE))  # what the store excludes is not worth a word
 
     def walk(start: Path) -> None:
         for dirpath, dirnames, filenames in os.walk(start):

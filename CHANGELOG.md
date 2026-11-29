@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Dotfiles inside skill, command and agent folders (`.env`, `.credentials.json`, ...) are never synced, and
+  are reported as skipped; a store that already holds one loses it on the next save (#62)
+- The secrets check also blocks `.env`-style lines whose key names a secret (`DATABASE_PASSWORD=...`,
+  `export GITHUB_TOKEN=...`, `client_secret: ...`), in any memory. References (`$VAR`, `${VAR}`), code
+  (`os.environ[...]`, `process.env.X`), placeholders and test fixtures without a digit are not flagged.
+  On one real store of 458 files it flags nothing (#62)
+
 ## 0.7.0 - 2026-11-29
 
 Xcode's agents join the global satellite, and a shared store is safer: an encrypted remote cannot lock

@@ -81,6 +81,49 @@ class TestSecrets(unittest.TestCase):
         self.assertEqual([h.kind for h in hits], ["anthropic-key", "aws-access-key"])
         self.assertNotIn("sk-ant", secrets.redact(text))
 
+    def test_env_style_secrets(self):
+        """#62: `KEY=value` and `KEY: value` lines whose key names a secret, in any file."""
+        secret = [
+            "DATABASE_PASSWORD=hunter2hunter2",
+            'export GITHUB_TOKEN="abcd1234efgh5678"',
+            "client_secret: Zx9!mQ2#pL7@vB4%",
+            "MY_API_KEY = 0f3a9c2e7b1d",
+            "  AUTH_TOKEN: 'k3y-w1th-d4shes'",
+            "STRIPE_PRIVATE_KEY=prv_8a7b6c5d4e",
+            "db_pwd=Tr0ub4dor&3x",
+        ]
+        for text in secret:
+            self.assertEqual([h.kind for h in secrets.scan(text)], ["env-secret"], text)
+        fine = [
+            "API_KEY=your-api-key",
+            "TOKEN_URL=https://auth.example.com/token",
+            "PASSWORD=${DB_PASSWORD}",
+            "SECRET=$VAULT_SECRET",
+            "api_key: <your key here>",
+            "GITHUB_TOKEN=",
+            "TOKEN: string",
+            "SECRET_PATH=/etc/app/secret",
+            "The token expires after an hour, so set TOKEN again.",
+            "PASSWORD=hunter2hunter2  # punk:allow",
+            "ACCESS_KEY_ID=true",
+            # each refused by one check only (digits, no placeholder word, no code characters)
+            "TOKEN_URL=https://auth.acme.io/v2/token",
+            "SECRET_PATH=/etc/app2/secret",
+            "SECRET=$VAULT_SECRET_2",
+            "API_KEY=<key-from-dashboard-1>",
+            # code and test fixtures, as found in real skills (all were flagged by a first version)
+            'api_key = os.environ.get("GEMINI_API_KEY")',
+            'process.env.GEMINI_API_KEY = "fixture-key";',
+            "  token = page.token;",
+            "credentials = service_account.Credentials.from_service_account_file(path)",
+            "self.credentials = Mock()",
+            "Tokens: `{default: 1}`",
+            "secret = 'secret-value'",
+            "  const secret = auth.secret;",
+        ]
+        for text in fine:
+            self.assertEqual(secrets.scan(text), [], text)
+
     def test_generic_secret_ignores_placeholders(self):
         placeholders = [
             "Set api_key: YOUR_API_KEY_GOES_HERE in the config.",
@@ -546,6 +589,49 @@ class TestSync(Base):
             s.init(str(remote), machine=name, track_global=False)
             self.assertTrue(s.exists())
             self.assertEqual(s.planted_links(), [])
+
+    def test_dotfiles_in_skill_folders_are_skipped(self):
+        """#62: a `.env` or credentials file in a skill, command or agent folder is never synced, and
+        is reported as skipped; ordinary skill files and the `.claude/.napkin.md` memory still are."""
+        home = Path(os.environ["HOME"])
+        p = self.project("app")
+        keep_project = [".claude/skills/deploy/SKILL.md", ".claude/skills/deploy/run.mjs",
+                        ".claude/agents/reviewer.md", ".claude/.napkin.md"]
+        skip_project = [".claude/skills/deploy/.env", ".claude/skills/deploy/.gitignore",
+                        ".claude/commands/.private/ship.md", ".claude/agents/.credentials.json"]
+        for rel in keep_project + skip_project:
+            (p / rel).parent.mkdir(parents=True, exist_ok=True)
+            (p / rel).write_text("x\n")
+        found = scan(p, "project")
+        self.assertEqual(sorted(found.files), sorted(keep_project))
+        self.assertEqual(sorted(rel for rel, _ in found.warnings), sorted(skip_project))
+        xc = "Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig"
+        keep_global = [".claude/skills/pdf/SKILL.md", f"{xc}/skills/pdf/SKILL.md"]
+        skip_global = [".claude/skills/pdf/.env", f"{xc}/skills/pdf/.env", ".claude/commands/.secrets.md"]
+        for rel in keep_global + skip_global + [".claude/skills/.trash/1/x/SKILL.md"]:
+            (home / rel).parent.mkdir(parents=True, exist_ok=True)
+            (home / rel).write_text("x\n")
+        found = scan(home, "global")
+        self.assertEqual(sorted(found.files), sorted(keep_global))
+        self.assertEqual(sorted(rel for rel, _ in found.warnings), sorted(skip_global))  # trash: silent
+        # what the store's own exclude covers is not reported either
+        self.assertEqual(sorted(rel for rel, _ in scan(home, "global", {"exclude": [".claude/skills/pdf/*"]}).warnings),
+                         sorted(r for r in skip_global if not r.startswith(".claude/skills/pdf/")))
+        # one already in a store leaves it on the next save
+        s = Store(self.tmp / "s")
+        s.init(track_global=False)
+        sid = s.track(p)
+        s.save()
+        old = s.records / sid / ".claude" / "skills" / "deploy" / ".env"
+        old.parent.mkdir(parents=True, exist_ok=True)
+        old.write_text("API=1\n")
+        s.git("add", "-A")
+        s.git("commit", "-qm", "an older punk saved it")
+        acts = s.save()
+        self.assertIn(("delete", ".claude/skills/deploy/.env"), [(x.kind, x.rel) for x in acts])
+        self.assertIn(("skipped", ".claude/skills/deploy/.env"), [(x.kind, x.rel) for x in acts])
+        self.assertFalse(old.exists())
+        self.assertTrue((p / ".claude" / "skills" / "deploy" / ".env").is_file())  # local file untouched
 
     def test_xcode_agent_memories(self):
         """Agents run inside Xcode keep their own config under ~/Library/Developer/Xcode/CodingAssistant

@@ -24,6 +24,27 @@ PATTERNS = [
 _PLACEHOLDER = re.compile(r"(?i)example|placeholder|your|change-?_?me|dummy|sample|redacted|fake|todo")
 _COMPILED = [(name, re.compile(rx)) for name, rx in PATTERNS]
 
+# `KEY=value` / `KEY: value` lines (.env files, YAML, shell exports) whose key names a secret (#62).
+# The generic pattern above needs a word boundary before the key, so it misses DATABASE_PASSWORD or
+# GITHUB_TOKEN, and a 16-character value, so it misses most passwords.
+_ENV_LINE = re.compile(r"(?m)^[ \t]*(?:export[ \t]+)?(?P<key>[A-Za-z_][A-Za-z0-9_.-]*)[ \t]*[:=][ \t]*"
+                       r"[\"']?(?P<value>[^\s\"']{8,})")
+_SECRET_KEY = re.compile(r"(?i)api[_.-]?key|secret|token|passw(?:or)?d|pwd|private[_.-]?key|credential"
+                         r"|access[_.-]?key")
+# Keys that name where a secret is, or something about it, rather than the secret itself.
+_NOT_A_SECRET = re.compile(r"(?i)[_.-](?:url|uri|path|file|dir|name|host|port|endpoint|id|type|expiry|"
+                           r"expires|ttl|header)$")
+_LITERALS = {"true", "false", "null", "none", "undefined"}
+# Code rather than a value: a call, an index, a statement end, or a dotted name (os.environ, page.token).
+_CODE = re.compile(r"[()\[\]{};,`=]|^[A-Za-z_]\w*(?:\.\w+)+$")
+
+
+def _looks_real(value: str) -> bool:
+    """A secret has a digit, or mixed case and a symbol; test fixtures like `fixture-key` do not."""
+    if re.search(r"\d", value):
+        return True
+    return bool(re.search(r"[a-z]", value) and re.search(r"[A-Z]", value) and re.search(r"[^A-Za-z0-9]", value))
+
 
 @dataclass
 class Hit:
@@ -60,6 +81,23 @@ def scan(text: str) -> list[Hit]:
                 continue
             taken.append((s, e))
             hits.append(Hit(name, text.count("\n", 0, s) + 1, s, e))
+    for m in _ENV_LINE.finditer(text):
+        key, value = m.group("key"), m.group("value")
+        if not _SECRET_KEY.search(key) or _NOT_A_SECRET.search(key):
+            continue
+        if value[0] in "$<{" or value.lower() in _LITERALS or _placeholder(value):
+            continue  # a reference (${VAR}, $VAR), a <placeholder>, or documentation
+        if _CODE.search(value) or not _looks_real(value):
+            continue  # code that reads a secret from somewhere, or a test fixture
+        s, e = m.span("value")
+        if any(s < te and ts < e for ts, te in taken):
+            continue
+        line_start = text.rfind("\n", 0, s) + 1
+        line_end = text.find("\n", s)
+        if ALLOW_MARKER in text[line_start: line_end if line_end != -1 else len(text)]:
+            continue
+        taken.append((s, e))
+        hits.append(Hit("env-secret", text.count("\n", 0, s) + 1, s, e))
     return sorted(hits, key=lambda h: h.start)
 
 
