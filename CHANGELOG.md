@@ -4,6 +4,8 @@
 
 - `punk install-hooks` keeps non-ASCII text in `~/.claude/settings.json` as written, instead of rewriting it as
   `\uXXXX` escapes (#60)
+- A relative `--home` or `PUNK_HOME` works with an encrypted remote: the store path was applied twice
+  in git commands (`sE/sE/.git/...`) and `punk sync` failed (#61)
 
 ## 0.8.0 - 2026-11-29
 

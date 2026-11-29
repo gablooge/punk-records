@@ -2572,6 +2572,25 @@ class TestEncryption(Base):
                            capture_output=True, text=True)
         return r.stdout.split()
 
+    def test_a_relative_home_works_with_an_encrypted_remote(self):
+        """#61: `punk --home <relative> sync` doubled the store path in git commands (sE/sE/.git/...)."""
+        cwd = os.getcwd()
+        os.chdir(self.tmp)
+        try:
+            self.assertEqual(cli.main(["--home", "rel-store", "init", "--no-global", "--machine", "r"]), 0)
+            self.assertEqual(cli.main(["--home", "rel-store", "encrypt", "init", str(self.remote)]), 0)
+            self.assertEqual(cli.main(["--home", "rel-store", "sync"]), 0)
+            self.assertEqual(self.remote_files(), ["punk-records.bundle.age", "punk-records.recipients"])
+            with unittest.mock.patch.dict(os.environ, {"PUNK_HOME": "rel-store"}):  # the same through PUNK_HOME
+                self.assertEqual(cli.main(["sync"]), 0)
+                self.assertTrue(Store().root.is_absolute())  # and for callers that pass no home at all
+            if os.name != "nt":  # `..` after a symlink is left to the OS, as before: not collapsed as text
+                (self.tmp / "elsewhere" / "deep").mkdir(parents=True)
+                (self.tmp / "link").symlink_to(self.tmp / "elsewhere" / "deep", target_is_directory=True)
+                self.assertEqual(Store("link/../st").root.resolve(), (self.tmp / "elsewhere" / "st").resolve())
+        finally:
+            os.chdir(cwd)
+
     def test_two_machines_share_an_encrypted_remote(self):
         a, pa = self.machine("a")
         (pa / "CLAUDE.md").write_text("# rules\n- secret sauce: use tabs\n")
