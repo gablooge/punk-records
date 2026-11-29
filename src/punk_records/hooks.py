@@ -119,7 +119,12 @@ def install(store: Store, project: Path | None = None, *, uninstall: bool = Fals
         if path.exists():
             path.with_name(path.name + ".punk-bak").write_bytes(path.read_bytes())
         tmp = path.with_name(path.name + ".punk-tmp")
-        _write_text(tmp, json.dumps(after, indent=2) + "\n")
+        try:  # non-ASCII kept as written (#60)
+            text = json.dumps(after, indent=2, ensure_ascii=False) + "\n"
+            text.encode("utf-8")
+        except UnicodeEncodeError:  # a lone surrogate (valid JSON, not UTF-8): keep the escapes
+            text = json.dumps(after, indent=2) + "\n"
+        _write_text(tmp, text)
         tmp.replace(path)
     if uninstall:
         return path, "removed"
