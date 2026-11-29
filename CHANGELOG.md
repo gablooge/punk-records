@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.8.0 - 2026-11-29
+
+Fewer secrets slip into a store: `.env`-style lines are blocked, and dotfiles in skill folders are never
+synced. A file that synced before can now be reported as skipped or blocked.
 
 - Dotfiles inside skill, command and agent folders (`.env`, `.credentials.json`, ...) are never synced, and
   are reported as skipped; a store that already holds one loses it on the next save (#62)
