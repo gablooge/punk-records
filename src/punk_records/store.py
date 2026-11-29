@@ -765,7 +765,8 @@ class Store:
                         target.unlink()
                         _prune_empty_dirs(target.parent, self.records)
                         synced.pop(rel, None)
-            actions.extend(self._save_links(sid, local_links, state, force=force, dry_run=dry_run))
+            actions.extend(self._save_links(sid, local_links, state, force=force, dry_run=dry_run,
+                                            dup=scanned.duplicate_links))
         if not dry_run:
             self.save_state(state)
             n = sum(a.kind in ("add", "update", "delete") for a in actions)
@@ -773,13 +774,17 @@ class Store:
         return actions
 
     def _save_links(self, sid: str, local: dict[str, str], state: dict, *, force: bool,
-                    dry_run: bool) -> list[Action]:
+                    dry_run: bool, dup: frozenset = frozenset()) -> list[Action]:
         """Three-way merge of this machine's symlinked memories into satellites/<sid>.json."""
         actions = []
         base = state["links"].setdefault(sid, {})
         stored = self._links(sid)
         new = dict(stored)
         for rel in sorted(set(local) | set(stored) | set(base)):
+            if under(rel, dup):  # a duplicate link here; another machine may have it for real (#63)
+                if not dry_run:
+                    base.pop(rel, None)
+                continue
             loc, rec, old = local.get(rel), stored.get(rel), base.get(rel)
             if loc == rec:
                 if not dry_run:
@@ -803,13 +808,18 @@ class Store:
         return actions
 
     def _restore_links(self, sid: str, root: Path, kind: str, cfg: dict, state: dict,
-                       recfiles: list[str], *, force: bool, prune: bool, dry_run: bool) -> list[Action]:
+                       recfiles: list[str], *, force: bool, prune: bool, dry_run: bool,
+                       dup: frozenset = frozenset()) -> list[Action]:
         """Recreate the store's symlinked memories locally, never clobbering local changes."""
         actions = []
         base = state["links"].setdefault(sid, {})
         synced = state["synced"].setdefault(sid, {})
         stored = self._links(sid)
         for rel in sorted(set(stored) | set(base)):
+            if under(rel, dup):  # never create a link through a duplicate linked folder (#63)
+                if not dry_run:
+                    base.pop(rel, None)
+                continue
             rec, old = stored.get(rel), base.get(rel)
             if rec is not None and not (is_memory_path(rel, kind, cfg) and is_memory_path(rec, kind, cfg)):
                 actions.append(Action("blocked", sid, rel, "symlink outside memory paths; refusing to create it"))
@@ -888,6 +898,7 @@ class Store:
             kind = self._kind(sid)
             synced = state["synced"].setdefault(sid, {})
             recfiles = _files_under(self.records / sid)
+            dup = frozenset()
             if kind == "global":  # never write through a linked folder that duplicates another (#63)
                 dup = scan(root, kind, cfg).duplicate_links
                 for rel in [r for r in recfiles if under(r, dup)]:
@@ -895,7 +906,7 @@ class Store:
                     if not dry_run:
                         synced.pop(rel, None)
             actions.extend(self._restore_links(sid, root, kind, cfg, state, recfiles,
-                                               force=force, prune=prune, dry_run=dry_run))
+                                               force=force, prune=prune, dry_run=dry_run, dup=dup))
             stored_links = self._links(sid)
             for rel in recfiles:
                 if not is_memory_path(rel, kind, cfg):

@@ -309,26 +309,31 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
                 elif full.is_file() and _is_text(full):
                     found.add(rel)
     else:
-        roots = set()
+        roots, literals = set(), []
         for pat in _globs(kind, config):
             prefix = _static_prefix(pat)
             target = root / prefix if prefix else root
             if prefix == pat:
-                if os.path.lexists(target):
-                    consider(target)
+                literals.append(target)
             elif target.is_dir() and target != root:
                 roots.add(target)
+        # Decided from the folders, before any file is read, so a first restore into an empty
+        # ~/.claude already knows Xcode's folder linked to it is a duplicate (#63).
+        folders = roots | {t.parent for t in literals if t.parent != root and t.parent.is_dir()}
         duplicates: set[str] = set()
         seen: set[tuple[int, int]] = set()
-        for r in sorted(roots, key=lambda d: (_link_count(root, d), d)):  # a real path wins over a link
-            key = _identity(r)
-            link = _first_link(root, r.relative_to(root).as_posix() + "/x")
+        for d in sorted(folders, key=lambda d: (_link_count(root, d), d)):  # a real path wins over a link
+            key = _identity(d)
+            link = _first_link(root, d.relative_to(root).as_posix() + "/x")
             if key in seen and link:
                 duplicates.add(link)
-                continue
             seen.add(key)
-            walk(r)
-        duplicates |= _drop_link_duplicates(root, found)
+        for t in literals:
+            if os.path.lexists(t) and not under(t.relative_to(root).as_posix(), duplicates):
+                consider(t)
+        for r in sorted(roots):
+            if not under(r.relative_to(root).as_posix(), duplicates):
+                walk(r)
         for link in duplicates:
             warnings.add((link, _duplicate_note(root, link)))
         return Scan(sorted(found), dict(sorted(links.items())), sorted(warnings), dict(sorted(followed.items())),
@@ -347,7 +352,7 @@ def _first_link(root: Path, rel: str) -> str | None:
 
 
 def _identity(path: Path) -> tuple[int, int]:
-    """The same file or folder however it is spelled or linked to (case-insensitive file systems too)."""
+    """The same folder however it is spelled or linked to (case-insensitive file systems too)."""
     st = path.stat()
     return st.st_dev, st.st_ino
 
@@ -367,26 +372,6 @@ def _duplicate_note(root: Path, link: str) -> str:
     except ValueError:
         shown = str(target)
     return f"a link to {shown}, which is synced there; not synced twice"
-
-
-def _drop_link_duplicates(root: Path, found: set) -> set[str]:
-    """#63: one path per real file. Among the paths that reach the same file, the one with the fewest
-    linked folders on the way (then the first by name) is kept; the others are dropped, and the
-    first linked folder on their way is returned. A link that is the only way to a file stays."""
-    by_file: dict[tuple[int, int], list[str]] = {}
-    for rel in found:
-        by_file.setdefault(_identity(root / rel), []).append(rel)
-    duplicates = set()
-    for rels in by_file.values():
-        if len(rels) < 2:
-            continue
-        rels.sort(key=lambda rel: (_link_count(root, root / rel), rel))
-        for rel in rels[1:]:
-            link = _first_link(root, rel)
-            if link:
-                found.discard(rel)
-                duplicates.add(link)
-    return duplicates
 
 
 def under(rel: str, folders) -> bool:

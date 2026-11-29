@@ -758,6 +758,14 @@ class TestSync(Base):
         self.assertEqual(sorted(found.files), [".claude/CLAUDE.md", ".claude/agents/reviewer.md"])
         self.assertEqual([rel for rel, _ in found.warnings],
                          ["Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig"])
+        # a symlinked memory under it is recorded once, under ~/.claude
+        (home / ".claude/napkin.md").write_text("- napkin\n")
+        (home / ".claude/CLAUDE.md").rename(home / ".claude/CLAUDE.real")
+        os.symlink("napkin.md", home / ".claude/CLAUDE.md")
+        self.assertEqual(sorted(scan(home, "global").links), [".claude/CLAUDE.md"])
+        os.unlink(home / ".claude/CLAUDE.md")
+        (home / ".claude/napkin.md").unlink()
+        (home / ".claude/CLAUDE.real").rename(home / ".claude/CLAUDE.md")
         s = Store(self.tmp / "s")
         s.init()
         acts = s.save()
@@ -784,6 +792,19 @@ class TestSync(Base):
                          ["Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig"])
 
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_a_duplicate_link_is_known_before_anything_is_restored(self):
+        """#63, review: on a first restore ~/.claude is still empty, yet Xcode's ClaudeAgentConfig linked
+        to it must already count as a duplicate, decided from the folders, not from their files."""
+        home = Path(os.environ["HOME"])
+        xc = home / "Library/Developer/Xcode/CodingAssistant"
+        (home / ".claude").mkdir()
+        xc.mkdir(parents=True)
+        (xc / "ClaudeAgentConfig").symlink_to(home / ".claude", target_is_directory=True)
+        found = scan(home, "global")
+        self.assertEqual(found.files, [])
+        self.assertEqual(sorted(found.duplicate_links), ["Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig"])
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_a_linked_folder_leaves_another_machines_real_folder_alone(self):
         """#63, review: A has Xcode's agents folder as a link to ~/.claude/agents, B has it as a real
         folder. A must not delete B's records, write B's files through its link into ~/.claude, or
@@ -804,6 +825,7 @@ class TestSync(Base):
         (home_b / xc_rel).mkdir(parents=True)
         (home_b / xc_rel / "r.md").write_text("- r in xcode on b\n")
         (home_b / xc_rel / "b-only.md").write_text("- only b\n")
+        os.symlink("r.md", home_b / xc_rel / "alias.md")  # a real symlinked memory in B's real folder
 
         def at(home):
             return unittest.mock.patch.dict(os.environ, {"HOME": str(home)})
@@ -819,22 +841,26 @@ class TestSync(Base):
             self.assertNotIn("conflict", [x.kind for x in acts])
             self.assertFalse((home_a / ".claude/agents/b-only.md").exists())  # not written through the link
             self.assertFalse((home_a / ".claude/commands/ship.md").exists())  # nor through an empty folder's
+            self.assertFalse(os.path.lexists(home_a / ".claude/agents/alias.md"))  # nor B's symlink
             self.assertEqual((home_a / ".claude/agents/r.md").read_text(), "- r from a\n")
             self.assertIn(("skipped", xc_rel), [(x.kind, x.rel) for x in acts])
             for rel in ("r.md", "b-only.md"):  # B's records are left in the store
                 self.assertTrue((a.records / "global" / xc_rel / rel).is_file(), rel)
             self.assertNotIn("conflict", [x.kind for x in a.sync()])
+            self.assertEqual(a.links("global").get(f"{xc_rel}/alias.md"), f"{xc_rel}/r.md")  # B's record kept
         with at(home_b):
             b.sync()
             b.restore(prune=True)
             self.assertEqual((home_b / xc_rel / "b-only.md").read_text(), "- only b\n")
             self.assertEqual((home_b / xc_rel / "r.md").read_text(), "- r in xcode on b\n")
+            self.assertTrue((home_b / xc_rel / "alias.md").is_symlink())
             self.assertTrue((home_b / ".claude/agents/r.md").is_file())  # A's own agent, synced normally
             # B turns its real Xcode folder into a link too: its save leaves the records for others
             shutil.rmtree(home_b / xc_rel)
             (home_b / xc_rel).symlink_to(home_b / ".claude/agents", target_is_directory=True)
             b.sync()
             self.assertTrue((b.records / "global" / xc_rel / "b-only.md").is_file())
+            self.assertEqual(b.links("global").get(f"{xc_rel}/alias.md"), f"{xc_rel}/r.md")  # link record kept
 
     def test_xcode_agent_memories(self):
         """Agents run inside Xcode keep their own config under ~/Library/Developer/Xcode/CodingAssistant
