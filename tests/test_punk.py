@@ -109,6 +109,11 @@ class TestSecrets(unittest.TestCase):
             '- password: "S3cret123"',
             "  - password: 'S3cret123'",
             '- password: "S3cret123"\r',
+            # real DSNs carry query strings, IPv6 hosts and host lists (review round 4)
+            "DB_PASSWORD=postgres://u:S3cretPw9@h:5432/db?sslmode=require",
+            "MONGO_SECRET=mongodb+srv://u:S3cretPw9@c.x.net/?retryWrites=true&w=majority",
+            "PG_PASSWORD=postgresql://u:S3cretPw9@[::1]:5432/db",
+            "DB_PASSWORD=postgres://u:S3cretPw9@h1:5432,h2:5432/db",
         ]
         for text in secret:
             self.assertEqual([h.kind for h in secrets.scan(text)], ["env-secret"], text)
@@ -155,6 +160,8 @@ class TestSecrets(unittest.TestCase):
             "- secret: rotated2x per year",
             "- secret: op://vault/item2",
             "SECRET_STORE=vault://kv/app2/db",
+            "db_password: postgres://user:password@localhost:5432/db?sslmode=disable",
+            "DB_PASSWORD=postgres://app:${DB_PASS}@db:5432/app",
             "secretKeyRef: abc-key-2",
             "secret_ref: vault/kv/app2",
         ]

@@ -51,7 +51,7 @@ def _secret_key(key: str) -> bool:
         return False
     return any(w in _SECRET_WORDS for w in words) or any(p in _SECRET_PAIRS for p in zip(words, words[1:]))
 _LITERALS = {"true", "false", "null", "none", "undefined"}
-_URL_CREDENTIALS = re.compile(r"://[^/\s@]*:[^/\s@]+@")  # redis://:pw@host, mysql://user:pw@host
+_URL_CREDENTIALS = re.compile(r"://[^/\s@]*:(?P<pw>[^/\s@]+)@")  # redis://:pw@host, mysql://user:pw@host
 # Code rather than a value: a call, an index, a statement end, or a dotted name (os.environ, page.token).
 _CODE = re.compile(r"[()\[\]{};,`=]|^[A-Za-z_]\w*(?:\.\w+)+$")
 
@@ -108,17 +108,23 @@ def scan(text: str) -> list[Hit]:
         if (identifier and m.group("sep") == "=" and m.group("sp1") and m.group("sp2")
                 and {w.rstrip("0123456789") for w in _words(value)} & set(_words(key))):
             continue  # `token = token_v2`: code naming a variable after the key (INI values are caught)
-        if "://" in value and not _URL_CREDENTIALS.search(value):
-            continue  # a URL or a vault reference (op://, vault://); a user:password@ in it is caught
-        rest = text[m.end("value"): (text.find("\n", m.end("value")) + 1 or len(text) + 1) - 1].strip()
-        if m.group("q") and rest.startswith(m.group("q")):
-            rest = rest[1:].strip()  # the closing quote of `- password: "S3cret123"` is not prose
-        if m.group("pre") == "-" and m.group("sep") == ":" and rest and not rest.startswith("#"):
-            continue  # `- secret: rotated2x per year`: a Markdown list item, prose
-        if value[0] in "$<{" or value.lower() in _LITERALS or _placeholder(value):
-            continue  # a reference (${VAR}, $VAR), a <placeholder>, or documentation
-        if _CODE.search(value) or not _looks_real(value):
-            continue  # code that reads a secret from somewhere, or a test fixture
+        if "://" in value:  # a URL is judged by the password in it, if any (DSNs carry ?a=b, [::1], h1,h2)
+            cred = _URL_CREDENTIALS.search(value)
+            if not cred:
+                continue  # a URL or a vault reference (op://, vault://)
+            pw = cred.group("pw")
+            if pw[0] in "$<{%" or _placeholder(pw) or not _looks_real(pw):
+                continue  # postgres://app:${DB_PASS}@db, postgres://user:password@localhost
+        else:
+            rest = text[m.end("value"): (text.find("\n", m.end("value")) + 1 or len(text) + 1) - 1].strip()
+            if m.group("q") and rest.startswith(m.group("q")):
+                rest = rest[1:].strip()  # the closing quote of `- password: "S3cret123"` is not prose
+            if m.group("pre") == "-" and m.group("sep") == ":" and rest and not rest.startswith("#"):
+                continue  # `- secret: rotated2x per year`: a Markdown list item, prose
+            if value[0] in "$<{" or value.lower() in _LITERALS or _placeholder(value):
+                continue  # a reference (${VAR}, $VAR), a <placeholder>, or documentation
+            if _CODE.search(value) or not _looks_real(value):
+                continue  # code that reads a secret from somewhere, or a test fixture
         s, e = m.span("value")
         if any(s < te and ts < e for ts, te in taken):
             continue
