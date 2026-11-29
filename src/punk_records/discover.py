@@ -76,6 +76,11 @@ PRUNE = {
 # Path segments that may never be written to, whatever the config says.
 FORBIDDEN_SEGMENTS = {".git", ".hg", ".svn", ".."}
 
+# Never memories, whatever the patterns say: the copy `restore --force` keeps of a file it replaced,
+# and anything in a `.trash` folder (Claude Code keeps deleted skills in .claude/skills/.trash).
+BACKUP_SUFFIX = ".punk-bak"
+TRASH = ".trash"
+
 MAX_BYTES = 1_000_000
 
 # Claude Code's auto memory for a project lives outside it, in
@@ -132,6 +137,8 @@ def is_memory_path(rel: str, kind: str, config: dict | None = None) -> bool:
     config = config or {}
     p = PurePosixPath(rel)
     if p.is_absolute() or not p.parts or any(s in FORBIDDEN_SEGMENTS for s in p.parts):
+        return False
+    if p.name.endswith(BACKUP_SUFFIX) or TRASH in p.parts[:-1]:
         return False
     if any(fnmatch.fnmatch(rel, pat) for pat in config.get("exclude", [])):
         return False

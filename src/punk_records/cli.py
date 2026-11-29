@@ -199,7 +199,14 @@ def cmd_encrypt(store: Store, a) -> int:
 
 
 def cmd_sync(store: Store, a) -> int:
-    return _report(store.sync(**_save_kw(a)), "in sync")
+    from .crypt import PushWithheld
+    try:
+        actions = store.sync(**_save_kw(a))
+    except PushWithheld as e:  # restored as usual; show what it did, then why nothing was pushed
+        _report(e.actions, "restored")
+        print(f"punk: {e}", file=sys.stderr)
+        return 2
+    return _report(actions, "in sync")
 
 
 def cmd_diff(store: Store, a) -> int:

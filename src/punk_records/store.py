@@ -962,12 +962,21 @@ class Store:
     @locked
     def sync(self, ids: list[str] | None = None, **save_kw) -> list[Action]:
         """save -> pull -> push -> restore. Works offline: it just saves and restores."""
+        from .crypt import PushWithheld
         actions = self.save(ids, **save_kw)
-        self.exchange()
+        held = None
+        try:
+            self.exchange()
+        except PushWithheld as e:  # pulled and merged; only the push waits, so restore all the same
+            held = e
         from .team import Team
         for name, error in Team(self).update():  # read-only subscriptions; never block your own sync
             actions.append(Action("skipped", f"@{name}", note=f"could not update: {error}"))
-        return actions + self.restore(ids)
+        actions += self.restore(ids)
+        if held:
+            held.actions = actions
+            raise held
+        return actions
 
     def export_bundle(self, path: Path) -> Path:
         """Write the whole store into one file for sneakernet / air-gapped transfer."""

@@ -12,7 +12,9 @@ pointing at <url>. Syncing then works like an air-gapped bundle exchange, over g
 
 Who can read it: this machine's own key plus recipients added *on this machine* (`.git/punk-state.json`).
 Recipients are never synced: age does not authenticate senders, so anyone able to write to the remote
-could otherwise add their own key to a synced list and read every later push.
+could otherwise add their own key to a synced list and read every later push. Instead, a machine that
+would encrypt to fewer keys than the bundle it pulled holds its push back (PushWithheld), so a machine
+that joined with its own key cannot lock out the ones that added it.
 
 age provides confidentiality, not authenticity: a hostile remote can still upload a bundle encrypted
 to your public key. The usual restore rules (memory paths only) still apply to what it contains.
@@ -53,11 +55,24 @@ def _err(r: subprocess.CompletedProcess) -> str:
     return (r.stderr or r.stdout or b"").decode("utf-8", "replace").strip()
 
 
+def _readers(data: bytes) -> int:
+    """How many X25519 recipients an age file was encrypted to: one `-> X25519` stanza each in its
+    plain-text header (other stanza types, such as grease, are not readers). 0 if it is not age."""
+    header = data.split(b"\n---", 1)[0] if data.startswith(b"age-encryption.org/v1\n") else b""
+    return sum(1 for line in header.split(b"\n") if line.startswith(b"-> X25519 "))
+
+
+class PushWithheld(NeedsAttention):
+    """The remote was readable by more keys than this machine would encrypt to, so pushing would lock
+    the others out. The pull and the restore still happen; only the push waits for a person."""
+
+
 class Crypt:
     def __init__(self, store: Store):
         self.store = store
         self.dir = store.root / ".git" / "punk-crypt"
         self.tmp = store.root / ".git" / "punk-crypt-tmp"
+        self.readers = 0  # recipients of the remote bundle pulled last, 0 before a pull
 
     # ----------------------------------------------------------------- basics
     @property
@@ -150,6 +165,7 @@ class Crypt:
         """Decrypt the remote bundle at `head` and merge it into the store."""
         self.git("fetch", "-q", "origin", f"+{REF}:refs/remotes/origin/main")
         data = self.git("cat-file", "blob", f"{head}:{BUNDLE}").stdout
+        self.readers = _readers(data)
         tmp = self._scratch()
         try:
             (tmp / "in.age").write_bytes(data)
@@ -207,6 +223,15 @@ class Crypt:
             head = self.remote_head()
             if head:
                 self.pull(head)
-            if not push or self.push(head):
+            if not push:
+                return True
+            mine = len(self.recipients())
+            if head and self.readers > mine:
+                raise PushWithheld(
+                    f"not pushed: the remote is encrypted to {self.readers} keys and this machine "
+                    f"encrypts to {mine}, so a push would lock out machines that can read it now. Run "
+                    f"`punk encrypt status` on one of them to see its keys, then `punk encrypt "
+                    f"add-recipient <key>` here for each, and sync again. Pulled and restored as usual.")
+            if self.push(head):
                 return True
         raise PunkError("the encrypted remote kept changing while pushing; run `punk sync` again")

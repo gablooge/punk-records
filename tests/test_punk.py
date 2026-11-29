@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -13,7 +15,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from punk_records import cli, secrets  # noqa: E402
 from punk_records.discover import discover, is_memory_path, scan  # noqa: E402
 from punk_records.mcp import handle  # noqa: E402
-from punk_records.store import PunkError, Store, normalize_remote  # noqa: E402
+from punk_records.store import NeedsAttention, PunkError, Store, normalize_remote  # noqa: E402
 
 # Tests mean LF content on every OS. Path.write_text has no `newline` argument before Python 3.10,
 # and on Windows it would write CRLF.
@@ -319,6 +321,31 @@ class TestSync(Base):
         s.save()
         self.assertEqual(s.memories("global"), [("global", ".claude/CLAUDE.md")])
         self.assertIn("short answers", s.context(self.tmp))
+
+    def test_trash_and_punk_backups_are_never_memories(self):
+        """Claude Code keeps deleted skills in .claude/skills/.trash (about 1,850 files on two real
+        machines), and `restore --force` leaves `.punk-bak` copies beside the files it replaced; inside
+        a skill folder, `skills/*` used to take both and sync them to every machine."""
+        home = Path(os.environ["HOME"])
+        keep = {".claude/skills/pdf/SKILL.md": "# PDF\n", ".claude/CLAUDE.md": "- mine\n"}
+        never = {
+            ".claude/skills/.trash/1795842021755-ab/computer-use/SKILL.md": "# old\n",
+            ".claude/skills/pdf/SKILL.md.punk-bak": "# PDF before restore\n",
+            ".claude/CLAUDE.md.punk-bak": "- before\n",
+            "Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig/skills/.trash/x/SKILL.md": "# old\n",
+        }
+        for rel, text in {**keep, **never}.items():
+            (home / rel).parent.mkdir(parents=True, exist_ok=True)
+            (home / rel).write_text(text)
+        self.assertEqual(sorted(scan(home, "global").files), sorted(keep))
+        p = self.project("app")
+        for rel in ("CLAUDE.md", ".claude/skills/lint/SKILL.md", ".claude/skills/lint/SKILL.md.punk-bak",
+                    ".claude/skills/.trash/1-x/lint/SKILL.md", "docs/.trash/CLAUDE.md"):
+            (p / rel).parent.mkdir(parents=True, exist_ok=True)
+            (p / rel).write_text("x\n")
+        self.assertEqual(sorted(scan(p, "project").files), sorted(["CLAUDE.md", ".claude/skills/lint/SKILL.md"]))
+        for rel in never:
+            self.assertFalse(is_memory_path(rel, "global"), rel)
 
     def test_xcode_agent_memories(self):
         """Agents run inside Xcode keep their own config under ~/Library/Developer/Xcode/CodingAssistant
@@ -2222,8 +2249,61 @@ class TestEncryption(Base):
         self.assertFalse(b.root.exists())  # the failed join cleaned up after itself
         b2, pb = self.machine("b", join=True)
         b2.track(pb)
-        b2.sync()
+        with self.assertRaises(NeedsAttention):  # b encrypts to its own key only: push held back
+            b2.sync()
         self.assertEqual((pb / "CLAUDE.md").read_text(), "x\n")
+
+    def test_a_machine_with_its_own_key_never_locks_the_others_out(self):
+        """A machine that joined with its own key encrypted its first push to itself only, so every
+        machine that could read the remote before could not any more. It now holds the push back
+        (and still restores) until it encrypts to as many keys as the remote it pulled."""
+        a, pa = self.machine("a")
+        (pa / "CLAUDE.md").write_text("from a\n")
+        sid = a.track(pa)
+        self.crypt(a).setup(str(self.remote))
+        key_b = self.tmp / "keys" / "b.key"
+        os.environ["PUNK_AGE_KEY"] = str(key_b)
+        pub_b = self.crypt(Store(self.tmp / "b-store")).public_key()  # makes b's key
+        os.environ["PUNK_AGE_KEY"] = str(self.key_a)
+        pub_a = self.crypt(a).public_key()
+        self.crypt(a).add_recipient(pub_b)
+        a.sync()  # the remote is now encrypted to a's and b's keys
+        head = subprocess.run(["git", "--git-dir", str(self.remote), "rev-parse", "main"],
+                              capture_output=True, text=True).stdout
+
+        b, pb = self.machine("b", key=key_b, join=True)
+        b.track(pb)
+        (pb / "AGENTS.md").write_text("from b\n")
+        with self.assertRaises(NeedsAttention) as e:
+            b.sync()
+        self.assertIn("add-recipient", str(e.exception))
+        self.assertIn("2 keys", str(e.exception))
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["--home", str(b.root), "sync"])
+        self.assertEqual(code, 2)  # the command says so too, after showing what it restored
+        self.assertEqual(out.getvalue().strip(), "restored")
+        self.assertIn("punk: not pushed:", err.getvalue())
+        self.assertEqual((pb / "CLAUDE.md").read_text(), "from a\n")  # restored all the same
+        self.assertEqual(subprocess.run(["git", "--git-dir", str(self.remote), "rev-parse", "main"],
+                                        capture_output=True, text=True).stdout, head)  # nothing pushed
+        os.environ["PUNK_AGE_KEY"] = str(self.key_a)
+        a.sync()  # a can still read the remote
+
+        os.environ["PUNK_AGE_KEY"] = str(key_b)
+        self.crypt(b).add_recipient(pub_a)
+        b.sync()  # encrypts to both keys now
+        os.environ["PUNK_AGE_KEY"] = str(self.key_a)
+        a.sync()
+        self.assertEqual((pa / "AGENTS.md").read_text(), "from b\n")
+        self.assertEqual(sid, b.satellite_for(pb))
+
+    def test_readers_counts_only_x25519_stanzas(self):
+        from punk_records.crypt import _readers
+        head = b"age-encryption.org/v1\n"
+        two = head + b"-> X25519 aaa\nbody\n-> X25519 bbb\nbody\n-> 7Z-grease x\nbody\n--- mac\n\x00-> X25519 ccc"
+        self.assertEqual(_readers(two), 2)  # grease is not a reader; nothing after the header counts
+        self.assertEqual(_readers(b"not an age file -> X25519 aaa\n"), 0)
 
     def test_tampered_remote_leaves_the_store_alone(self):
         a, pa = self.machine("a")

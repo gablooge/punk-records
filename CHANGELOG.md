@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Encrypted remotes: a machine that joined with its own key encrypted its first push to that key
+  only, so every other machine lost access to the remote. A machine that would encrypt to fewer keys
+  than the remote it pulled now holds its push back (exit 2, with the keys to add) and still pulls
+  and restores
+- Never synced as memories: anything in a `.trash` folder (Claude Code's deleted skills, about 1,850
+  files on two real machines) and the `.punk-bak` copies `restore --force` leaves, which `skills/*`
+  used to pick up
 - Xcode: memories, commands, agents and skills of the agents run inside Xcode (Claude Agent,
   Codex, Gemini, under `~/Library/Developer/Xcode/CodingAssistant/`) are part of the global
   satellite (Gemini's also as `gemini/.gemini/GEMINI.md`); Xcode's MCP list and the agents'
