@@ -103,6 +103,12 @@ class TestSecrets(unittest.TestCase):
             "password = Hunter2isGreat",
             "secret_key = Abc123xyz",
             "password = hashed_pw1",  # Python code reads the same; mark it punk:allow if it is code
+            # a URL with a password in it, and quoted list items (review round 3)
+            "REDIS_PASSWORD=redis://:S3cretPw9@cache/0",
+            "db_password: mysql://root:S3cretPw9@localhost/x",
+            '- password: "S3cret123"',
+            "  - password: 'S3cret123'",
+            '- password: "S3cret123"\r',
         ]
         for text in secret:
             self.assertEqual([h.kind for h in secrets.scan(text)], ["env-secret"], text)
@@ -148,6 +154,7 @@ class TestSecrets(unittest.TestCase):
             "  , password: userPass2",
             "- secret: rotated2x per year",
             "- secret: op://vault/item2",
+            "SECRET_STORE=vault://kv/app2/db",
             "secretKeyRef: abc-key-2",
             "secret_ref: vault/kv/app2",
         ]
