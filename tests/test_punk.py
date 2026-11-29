@@ -382,33 +382,54 @@ class TestSync(Base):
         self.assertFalse((pb / ".claude").exists())  # never restored here
 
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
-    def test_a_symlinked_store_folder_is_never_written_or_swept(self):
-        """A remote can turn records/<sid> into a symlink out of the store (git stores it as a link).
-        save must not follow it: not to write memories there, not to delete what an exclude matches."""
-        s = Store(self.tmp / "s")
-        s.init(track_global=False)
-        p = self.project("app")
-        (p / "CLAUDE.md").write_text("v1\n")
-        sid = s.track(p)
-        s.save()
+    def test_a_symlink_planted_in_the_store_stops_everything_but_git(self):
+        """punk never commits a symlink under records/ or satellites/, but a remote can (git keeps
+        links). Wherever one is, at any depth, punk must not write, delete or read through it."""
         outside = self.tmp / "outside"
-        (outside / "Documents").mkdir(parents=True)
-        (outside / "Documents" / "taxes.pdf").write_text("keep me\n")
-        shutil.rmtree(s.records / sid.split("/")[0])
-        (s.records / sid).parent.mkdir(parents=True)
-        (s.records / sid).symlink_to(outside, target_is_directory=True)
-        (s.root / "punk.json").write_text(json.dumps({"include": [], "exclude": ["Documents/*"]}))
-        (p / "CLAUDE.md").write_text("v2\n")
-        acts = s.save()
-        self.assertTrue((outside / "Documents" / "taxes.pdf").is_file())
-        self.assertFalse((outside / "CLAUDE.md").exists())
-        self.assertEqual([(x.kind, x.sat) for x in acts], [("blocked", sid)])
-        self.assertIn("symlink", acts[0].note)
-        # restore must not copy files from wherever the link points into the project either
-        (outside / "AGENTS.md").write_text("read from outside the store\n")
-        acts = s.restore()
-        self.assertFalse((p / "AGENTS.md").exists())
-        self.assertEqual([(x.kind, x.sat) for x in acts], [("blocked", sid)])
+        cases = {
+            "folder": lambda s, sid: (s.records / sid, outside),
+            "nested folder": lambda s, sid: (s.records / sid / ".claude", outside),
+            "file": lambda s, sid: (s.records / sid / "AGENTS.md", outside / "keep.md"),
+            "satellite json": lambda s, sid: (s.root / "satellites" / f"{sid}.json", outside / "keep.md"),
+            "parent of the id": lambda s, sid: (s.records / sid.split("/")[0], outside),
+            "records itself": lambda s, sid: (s.records, outside),
+        }
+        for name, where in cases.items():
+            with self.subTest(name):
+                shutil.rmtree(outside, ignore_errors=True)
+                (outside / "Documents").mkdir(parents=True)
+                (outside / "Documents" / "taxes.pdf").write_text("keep me\n")
+                (outside / "keep.md").write_text("precious\n")
+                (outside / "AGENTS.md").write_text("read from outside the store\n")
+                s = Store(self.tmp / f"s-{name}")
+                s.init(track_global=False)
+                p = self.project(f"app-{name}")
+                (p / "CLAUDE.md").write_text("v1\n")
+                sid = s.track(p)
+                s.save()
+                link, target = where(s, sid)
+                if link.is_dir():
+                    shutil.rmtree(link)
+                elif link.exists():
+                    link.unlink()
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(target, target_is_directory=target.is_dir())
+                (s.root / "punk.json").write_text(json.dumps({"include": [], "exclude": ["Documents/*"]}))
+                (p / "CLAUDE.md").write_text("v2\n")
+                (p / ".claude").mkdir(exist_ok=True)
+                (p / ".claude" / "napkin.md").write_text("- napkin\n")
+                calls = (lambda s=s: s.save(force=True), lambda s=s: s.restore(force=True), lambda s=s: s.sync(),
+                         lambda s=s, sid=sid: s.read(sid, "AGENTS.md"), lambda s=s, p=p: s.context(p),
+                         lambda s=s, sid=sid: s.write(sid, "AGENTS.md", "x\n"), lambda s=s, sid=sid: s.links(sid))
+                for call in calls:
+                    with self.assertRaises(NeedsAttention) as e:
+                        call()
+                    self.assertIn("symlink", str(e.exception))
+                self.assertEqual(sorted(x.name for x in outside.iterdir()), ["AGENTS.md", "Documents", "keep.md"])
+                self.assertTrue((outside / "Documents" / "taxes.pdf").is_file())
+                self.assertEqual((outside / "keep.md").read_text(), "precious\n")
+                self.assertFalse((p / "AGENTS.md").exists())
+                self.assertEqual(cli.main(["--home", str(s.root), "git", "status", "--short"]), 0)  # to fix it
 
     def test_xcode_agent_memories(self):
         """Agents run inside Xcode keep their own config under ~/Library/Developer/Xcode/CodingAssistant

@@ -362,7 +362,7 @@ def cmd_remember(store: Store, a) -> int:
 
 
 def cmd_git(store: Store, a) -> int:
-    store.require()
+    store.require(allow_links=True)  # how a planted symlink gets removed
     return subprocess.call(["git", "-C", str(store.root), *a.args])
 
 

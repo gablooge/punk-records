@@ -368,9 +368,37 @@ class Store:
     def exists(self) -> bool:
         return (self.root / ".git").is_dir()
 
-    def require(self) -> None:
+    def require(self, *, allow_links: bool = False) -> None:
         if not self.exists():
             raise PunkError(f"no store at {self.root} - run `punk init` first")
+        if not allow_links:
+            self._refuse_planted_links()
+
+    def planted_links(self) -> list[str]:
+        """Symlinks under records/ or satellites/, as store-relative paths. punk never writes one
+        there (symlinked memories live in satellites/*.json), but git keeps links, so a remote can
+        commit one that points anywhere, and reading or writing through it would leave the store."""
+        found = []
+        for top in (self.records, self.root / "satellites"):
+            if top.is_symlink():
+                found.append(top.relative_to(self.root).as_posix())
+                continue
+            for dirpath, dirnames, filenames in os.walk(top):  # never follows links
+                for name in dirnames + filenames:
+                    path = Path(dirpath) / name
+                    if path.is_symlink():
+                        found.append(path.relative_to(self.root).as_posix())
+        return sorted(found)
+
+    def _refuse_planted_links(self) -> None:
+        links = self.planted_links()
+        if links:
+            shown = ", ".join(links[:5]) + (f" and {len(links) - 5} more" if len(links) > 5 else "")
+            raise NeedsAttention(
+                f"the store has a symlink where punk never writes one ({shown}); a remote can plant it to "
+                f"make punk read or write outside the store, so nothing was read or written. Remove it "
+                f"with `punk git rm <path>` (removes the link only, not what it points to), then "
+                f"`punk git commit -m \"remove planted link\"` and sync again.")
 
     def git(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
         r = _git_run(["-C", str(self.root), *args])
@@ -568,6 +596,7 @@ class Store:
 
     def links(self, sid: str) -> dict[str, str]:
         """Symlinked memories recorded for a satellite: {link relpath: target relpath}."""
+        self._refuse_planted_links()
         try:
             links = _read_json(self._meta_path(sid)).get("links", {})
         except (FileNotFoundError, ValueError, AttributeError):
@@ -619,11 +648,6 @@ class Store:
                 continue
             kind = self._kind(sid)
             dest = self.records / sid
-            if self._leaves_records(dest):
-                actions.append(Action("blocked", sid, note=f"its store folder records/{sid} is or passes "
-                                      "through a symlink, which a remote can plant; not saved. Check the "
-                                      "store (`punk git status`) and remove the link."))
-                continue
             scanned = scan(root, kind, cfg)
             found, local_links = scanned.files, scanned.links
             actions.extend(Action("skipped", sid, rel, why) for rel, why in scanned.warnings)
@@ -689,17 +713,6 @@ class Store:
             n = sum(a.kind in ("add", "update", "delete") for a in actions)
             self.commit(message or f"save {n} memories from {state['machine']}")
         return actions
-
-    def _leaves_records(self, dest: Path) -> bool:
-        """True if records/<sid> is, or passes through, a symlink: git keeps links, so a remote can
-        point a satellite's store folder anywhere, and save would write and sweep there."""
-        top = self.records
-        path = top
-        for part in dest.relative_to(top).parts:
-            path = path / part
-            if path.is_symlink():
-                return True
-        return top.is_symlink()
 
     def _save_links(self, sid: str, local: dict[str, str], state: dict, *, force: bool,
                     dry_run: bool) -> list[Action]:
@@ -815,11 +828,6 @@ class Store:
                 actions.append(Action("missing", sid, note=moved))
                 continue
             kind = self._kind(sid)
-            if self._leaves_records(self.records / sid):
-                actions.append(Action("blocked", sid, note=f"its store folder records/{sid} is or passes "
-                                      "through a symlink, which a remote can plant; not restored. Check "
-                                      "the store (`punk git status`) and remove the link."))
-                continue
             synced = state["synced"].setdefault(sid, {})
             recfiles = _files_under(self.records / sid)
             actions.extend(self._restore_links(sid, root, kind, cfg, state, recfiles,
@@ -1076,10 +1084,12 @@ class Store:
 
     # ------------------------------------------------------------ consumption
     def memories(self, sid: str | None = None) -> list[tuple[str, str]]:
+        self._refuse_planted_links()
         sats = [sid] if sid else sorted(self.satellites())
         return [(s, rel) for s in sats for rel in _files_under(self.records / validate_id(s))]
 
     def read(self, sid: str, rel: str) -> str:
+        self._refuse_planted_links()
         validate_id(sid)
         base = self.records / sid
         target = _safe_target(base, self._follow_links(sid, rel))
@@ -1089,6 +1099,7 @@ class Store:
 
     def search(self, query: str, regex: bool = False, sid: str | None = None):
         """Matching lines in your memories, then in subscribed team stores (labelled `@name/<sid>`)."""
+        self._refuse_planted_links()
         rx = re.compile(query if regex else re.escape(query), re.IGNORECASE)
         for s, rel in self.memories(sid):
             for n, line in enumerate(self.read(s, rel).splitlines(), 1):
@@ -1113,6 +1124,7 @@ class Store:
         Order: subscribed team rules, your global memories, team notes for this project, your project
         memories. Your own notes come after the team's, so they read as the final word.
         """
+        self._refuse_planted_links()
         from .team import Team, project_id
         team, parts = Team(self), []
 
@@ -1163,6 +1175,7 @@ class Store:
         it); required when the file exists. Refuses if this machine's copy has unsaved edits, so they
         are never overwritten. Keeps a CRLF file CRLF. Returns (path written, new sha256).
         """
+        self._refuse_planted_links()
         rel, target, local_root = self._write_target(sid, rel)
         if secrets.scan(content):
             raise PunkError("refusing to store text that looks like a secret")
@@ -1196,6 +1209,7 @@ class Store:
         local link on this machine, if it stays inside the project, then links recorded in the
         store. Returns the path that was written.
         """
+        self._refuse_planted_links()
         rel, target, local_root = self._write_target(sid, rel)
         if secrets.scan(text):
             raise PunkError("refusing to store text that looks like a secret")
