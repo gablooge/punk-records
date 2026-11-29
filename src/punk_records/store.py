@@ -499,6 +499,10 @@ class Store:
 
     # ------------------------------------------------------------- satellites
     def satellites(self) -> dict[str, dict]:
+        self._refuse_planted_links()
+        return self._satellites()
+
+    def _satellites(self) -> dict[str, dict]:  # unchecked: for callers that already checked
         base = self.root / "satellites"
         out = {}
         for f in sorted(base.rglob("*.json")) if base.is_dir() else []:
@@ -533,7 +537,7 @@ class Store:
     @locked
     def untrack(self, sid: str, purge: bool = False) -> None:
         state = self.load_state()
-        if sid not in state["paths"] and sid not in self.satellites():
+        if sid not in state["paths"] and sid not in self._satellites():
             raise PunkError(f"unknown satellite: {sid}")
         state["paths"].pop(sid, None)
         state["synced"].pop(sid, None)
@@ -558,7 +562,7 @@ class Store:
         if best:
             return best
         sid = derive_id(path)
-        return sid if sid in self.satellites() else None
+        return sid if sid in self._satellites() else None
 
     def _local_ids(self, state: dict, ids: list[str] | None) -> list[str]:
         known = state["paths"]
@@ -578,7 +582,7 @@ class Store:
         """
         if self._kind(sid) == "global":
             return ""
-        remote = self.satellites().get(sid, {}).get("remote")
+        remote = self._satellites().get(sid, {}).get("remote")
         want = normalize_remote(remote) if isinstance(remote, str) else None
         if not want:
             return ""
@@ -589,7 +593,7 @@ class Store:
         return f"{root} is no longer a clone of {remote}; moved? `punk track <new path>`"
 
     def _kind(self, sid: str) -> str:
-        return "global" if sid == GLOBAL_ID else self.satellites().get(sid, {}).get("kind", "project")
+        return "global" if sid == GLOBAL_ID else self._satellites().get(sid, {}).get("kind", "project")
 
     def _meta_path(self, sid: str) -> Path:
         return self.root / "satellites" / f"{validate_id(sid)}.json"
@@ -597,6 +601,9 @@ class Store:
     def links(self, sid: str) -> dict[str, str]:
         """Symlinked memories recorded for a satellite: {link relpath: target relpath}."""
         self._refuse_planted_links()
+        return self._links(sid)
+
+    def _links(self, sid: str) -> dict[str, str]:  # unchecked: for callers that already checked
         try:
             links = _read_json(self._meta_path(sid)).get("links", {})
         except (FileNotFoundError, ValueError, AttributeError):
@@ -607,7 +614,7 @@ class Store:
 
     def _follow_links(self, sid: str, rel: str) -> str:
         """The memory file a recorded symlink chain ends at (`rel` itself if it is no link)."""
-        links, seen = self.links(sid), set()
+        links, seen = self._links(sid), set()
         while rel in links:
             if rel in seen:
                 raise PunkError(f"symlink loop at {sid}/{rel}")
@@ -719,7 +726,7 @@ class Store:
         """Three-way merge of this machine's symlinked memories into satellites/<sid>.json."""
         actions = []
         base = state["links"].setdefault(sid, {})
-        stored = self.links(sid)
+        stored = self._links(sid)
         new = dict(stored)
         for rel in sorted(set(local) | set(stored) | set(base)):
             loc, rec, old = local.get(rel), stored.get(rel), base.get(rel)
@@ -750,7 +757,7 @@ class Store:
         actions = []
         base = state["links"].setdefault(sid, {})
         synced = state["synced"].setdefault(sid, {})
-        stored = self.links(sid)
+        stored = self._links(sid)
         for rel in sorted(set(stored) | set(base)):
             rec, old = stored.get(rel), base.get(rel)
             if rec is not None and not (is_memory_path(rel, kind, cfg) and is_memory_path(rec, kind, cfg)):
@@ -832,7 +839,7 @@ class Store:
             recfiles = _files_under(self.records / sid)
             actions.extend(self._restore_links(sid, root, kind, cfg, state, recfiles,
                                                force=force, prune=prune, dry_run=dry_run))
-            stored_links = self.links(sid)
+            stored_links = self._links(sid)
             for rel in recfiles:
                 if not is_memory_path(rel, kind, cfg):
                     actions.append(Action("blocked", sid, rel, "not a memory path; refusing to write it"))
@@ -913,6 +920,15 @@ class Store:
             raise PunkError(f"could not fetch {what}: {_first_line_of(r.stderr or r.stdout)}\n"
                             f"{(r.stderr or r.stdout).strip()}")
         theirs = self.git("rev-parse", "FETCH_HEAD").stdout.strip()
+        planted = [ln.split("\t", 1)[1] for ln in
+                   self.git("ls-tree", "-r", theirs, "--", "records", "satellites").stdout.splitlines()
+                   if ln.startswith("120000 ")]
+        if planted:
+            shown = ", ".join(planted[:5]) + (f" and {len(planted) - 5} more" if len(planted) > 5 else "")
+            raise NeedsAttention(
+                f"could not merge {what}: it has a symlink where punk never writes one ({shown}), which "
+                f"could make punk read or write outside the store. The store was left as it was; remove "
+                f"the link on the machine that pushed it (`punk git rm <path>`), then sync.")
         if self.git("merge-base", "HEAD", theirs, check=False).returncode == 1:
             self._join(theirs, what, url)
             return
@@ -971,7 +987,7 @@ class Store:
                         or sha((self.records / sid / rel).read_bytes()) != st.get("record")]:
                 del files[rel]
         for sid, base in state["links"].items():
-            stored = self.links(sid)
+            stored = self._links(sid)
             for rel in [rel for rel, target in base.items() if stored.get(rel) != target]:
                 del base[rel]
         self.save_state(state)
@@ -1057,7 +1073,7 @@ class Store:
             scanned = scan(root, kind, cfg)
             local = set(scanned.files)
             stored = {r for r in _files_under(self.records / sid) if is_memory_path(r, kind, cfg)}
-            links = self.links(sid)
+            links = self._links(sid)
             for r in sorted(local | stored | set(scanned.links) | set(links)):
                 if rel is not None and r != rel:
                     continue
@@ -1085,11 +1101,14 @@ class Store:
     # ------------------------------------------------------------ consumption
     def memories(self, sid: str | None = None) -> list[tuple[str, str]]:
         self._refuse_planted_links()
-        sats = [sid] if sid else sorted(self.satellites())
+        sats = [sid] if sid else sorted(self._satellites())
         return [(s, rel) for s in sats for rel in _files_under(self.records / validate_id(s))]
 
     def read(self, sid: str, rel: str) -> str:
         self._refuse_planted_links()
+        return self._read(sid, rel)
+
+    def _read(self, sid: str, rel: str) -> str:  # unchecked: for callers that already checked
         validate_id(sid)
         base = self.records / sid
         target = _safe_target(base, self._follow_links(sid, rel))
@@ -1102,7 +1121,7 @@ class Store:
         self._refuse_planted_links()
         rx = re.compile(query if regex else re.escape(query), re.IGNORECASE)
         for s, rel in self.memories(sid):
-            for n, line in enumerate(self.read(s, rel).splitlines(), 1):
+            for n, line in enumerate(self._read(s, rel).splitlines(), 1):
                 if rx.search(line):
                     yield s, rel, n, line
         from .team import Team
@@ -1129,9 +1148,9 @@ class Store:
         team, parts = Team(self), []
 
         def mine(sid: str) -> None:
-            if sid in self.satellites():
+            if sid in self._satellites():
                 for _, rel in self.memories(sid):
-                    parts.append(f"<!-- punk-records: {sid}/{rel} -->\n{self.read(sid, rel).rstrip()}\n")
+                    parts.append(f"<!-- punk-records: {sid}/{rel} -->\n{self._read(sid, rel).rstrip()}\n")
 
         def theirs(sid: str) -> None:
             for label, where, text in team.sections([sid]):
@@ -1153,7 +1172,7 @@ class Store:
         """
         self.require()
         validate_id(sid)
-        if sid not in self.satellites():
+        if sid not in self._satellites():
             raise PunkError(f"unknown satellite: {sid}")
         kind, cfg = self._kind(sid), self.config()
         if not is_memory_path(rel, kind, cfg):

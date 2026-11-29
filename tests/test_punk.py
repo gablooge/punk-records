@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -420,7 +421,8 @@ class TestSync(Base):
                 (p / ".claude" / "napkin.md").write_text("- napkin\n")
                 calls = (lambda s=s: s.save(force=True), lambda s=s: s.restore(force=True), lambda s=s: s.sync(),
                          lambda s=s, sid=sid: s.read(sid, "AGENTS.md"), lambda s=s, p=p: s.context(p),
-                         lambda s=s, sid=sid: s.write(sid, "AGENTS.md", "x\n"), lambda s=s, sid=sid: s.links(sid))
+                         lambda s=s, sid=sid: s.write(sid, "AGENTS.md", "x\n"), lambda s=s, sid=sid: s.links(sid),
+                         lambda s=s: s.satellites())
                 for call in calls:
                     with self.assertRaises(NeedsAttention) as e:
                         call()
@@ -430,6 +432,84 @@ class TestSync(Base):
                 self.assertEqual((outside / "keep.md").read_text(), "precious\n")
                 self.assertFalse((p / "AGENTS.md").exists())
                 self.assertEqual(cli.main(["--home", str(s.root), "git", "status", "--short"]), 0)  # to fix it
+
+    def test_search_and_context_walk_the_store_once(self):
+        s = Store(self.tmp / "s")
+        s.init(track_global=False)
+        p = self.project("app")
+        for i in range(12):
+            (p / ".claude" / f"n{i}.md").parent.mkdir(parents=True, exist_ok=True)
+            (p / ".claude" / f"n{i}.md").write_text(f"- note {i}\n")
+        sid = s.track(p)
+        s.save()
+        real = Store.planted_links
+        for name, call in (("search", lambda: s.search("note")), ("context", lambda: s.context(p)),
+                           ("satellites", s.satellites), ("read", lambda: s.read(sid, ".claude/n0.md"))):
+            walks = []
+            def counted(self, walks=walks):
+                walks.append(1)
+                return real(self)
+            with unittest.mock.patch.object(Store, "planted_links", counted):
+                call()
+            self.assertLessEqual(len(walks), 2, name)  # once or twice per command, not once per file
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_a_link_from_the_remote_is_refused_before_anything_is_merged(self):
+        """Rejected at pull time, the store stays exactly as it was, for a rebase and for a join."""
+        remote = self.tmp / "remote.git"
+        git("init", "-q", "--bare", str(remote), cwd=self.tmp)
+        a = Store(self.tmp / "a-store")
+        a.init(machine="a", track_global=False)
+        git("remote", "add", "origin", str(remote), cwd=a.root)
+        pa = self.project("a/app")
+        (pa / "CLAUDE.md").write_text("- from a\n")
+        sid = a.track(pa)
+        a.sync()
+        b = Store(self.tmp / "b-store")  # clones, so a later pull rebases
+        b.init(str(remote), machine="b", track_global=False)
+        pb = self.project("b/app")
+        b.track(pb)
+        b.sync()
+        c = Store(self.tmp / "c-store")  # started on its own, so its first pull joins
+        c.init(machine="c", track_global=False)
+        git("remote", "add", "origin", str(remote), cwd=c.root)
+        pc = self.project("c/app")
+        (pc / "CLAUDE.md").write_text("- from c\n")
+        c.track(pc)
+        c.save()
+        (a.records / sid / "notes").symlink_to(self.tmp / "outside", target_is_directory=True)
+        a.git("add", "-A")
+        a.git("commit", "-qm", "a planted link")
+        a.git("push", "-q", "origin", "HEAD")
+        for store in (b, c):
+            head = store.git("rev-parse", "HEAD").stdout
+            state = (store.root / ".git" / "punk-state.json").read_text()
+            with self.assertRaises(NeedsAttention) as e:
+                store.sync()
+            self.assertIn(f"records/{sid}/notes", str(e.exception))
+            self.assertEqual(store.git("rev-parse", "HEAD").stdout, head)
+            self.assertEqual((store.root / ".git" / "punk-state.json").read_text(), state)
+            self.assertEqual(store.planted_links(), [])
+        a.git("rm", "-q", f"records/{sid}/notes")
+        a.git("commit", "-qm", "link removed")
+        a.git("push", "-q", "origin", "HEAD")
+        acts = c.sync()  # now the join goes ahead, and a's version of CLAUDE.md is a conflict here
+        self.assertIn(("conflict", "CLAUDE.md"), [(x.kind, x.rel) for x in acts])
+        self.assertEqual((pc / "CLAUDE.md").read_text(), "- from c\n")
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_session_start_reports_a_planted_link_as_attention(self):
+        from punk_records import hooks
+        s = Store(self.tmp / "s")
+        s.init(track_global=False)
+        p = self.project("app")
+        (p / "CLAUDE.md").write_text("x\n")
+        sid = s.track(p)
+        s.save()
+        (s.records / sid / "notes").symlink_to(self.tmp, target_is_directory=True)
+        out = hooks.session(s, "start", p)
+        self.assertTrue(out.attention)
+        self.assertFalse(out.failed)
 
     def test_xcode_agent_memories(self):
         """Agents run inside Xcode keep their own config under ~/Library/Developer/Xcode/CodingAssistant
