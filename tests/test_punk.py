@@ -98,6 +98,11 @@ class TestSecrets(unittest.TestCase):
             '  - "POSTGRES_PASSWORD=S3cret123"',
             "authToken: Xy9kLm2pQr7s",
             '  "apiKey": "k3yValue9876",',
+            # INI, .pypirc, .my.cnf: spaces around `=`, unquoted (review round 2)
+            "API_TOKEN = abc123def456",
+            "password = Hunter2isGreat",
+            "secret_key = Abc123xyz",
+            "password = hashed_pw1",  # Python code reads the same; mark it punk:allow if it is code
         ]
         for text in secret:
             self.assertEqual([h.kind for h in secrets.scan(text)], ["env-secret"], text)
@@ -138,8 +143,13 @@ class TestSecrets(unittest.TestCase):
             "OLDPWD=/Users/x/Projects2",
             "credential.helper=osxkeychain2",
             "token = token_v2",
-            "password = hashed_pw1",
-            "secret = hmacKey256",
+            # object literals in code, prose in Markdown lists, references (review round 2)
+            "  { token: authToken2 }",
+            "  , password: userPass2",
+            "- secret: rotated2x per year",
+            "- secret: op://vault/item2",
+            "secretKeyRef: abc-key-2",
+            "secret_ref: vault/kv/app2",
         ]
         for text in fine:
             self.assertEqual(secrets.scan(text), [], text)
@@ -624,8 +634,10 @@ class TestSync(Base):
             (p / rel).write_text("x\n")
         found = scan(p, "project")
         self.assertEqual(sorted(found.files), sorted(keep_project))
-        # .credentials.json under a project's agents/ would not sync anyway (only *.md there): no warning
-        warned = [r for r in skip_project if r != ".claude/agents/.credentials.json"]
+        # .credentials.json under a project's agents/ would not sync anyway (only *.md there), and a
+        # .gitignore is skipped quietly: no warning for either
+        warned = [r for r in skip_project if r not in (".claude/agents/.credentials.json",
+                                                       ".claude/skills/deploy/.gitignore")]
         self.assertEqual(sorted(rel for rel, _ in found.warnings), sorted(warned))
         xc = "Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig"
         keep_global = [".claude/skills/pdf/SKILL.md", f"{xc}/skills/pdf/SKILL.md"]

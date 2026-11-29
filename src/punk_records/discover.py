@@ -86,6 +86,8 @@ TRASH = ".trash"
 # `.env` files and credentials end up (#62).
 TOOL_DIRS = {"skills", "commands", "agents"}
 TOOL_PARENTS = {".claude", "ClaudeAgentConfig"}
+# Skipped like any other dotfile there, but harmless and common enough not to mention on every save.
+QUIET_DOTFILES = {".DS_Store", ".gitignore", ".gitattributes", ".gitkeep", ".keep"}
 SKIPPED_DOTFILE = "a dotfile in a skill, command or agent folder (.env, credentials, ...); not synced"
 
 
@@ -276,7 +278,7 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
             return
         if full.is_file() and is_memory_path(rel, kind, config) and _is_text(full):
             found.add(rel)
-        elif (full.is_file() and full.name != ".DS_Store" and _tool_dotfile(PurePosixPath(rel).parts)
+        elif (full.is_file() and full.name not in QUIET_DOTFILES and _tool_dotfile(PurePosixPath(rel).parts)
               and TRASH not in rel.split("/")
               and any(fnmatch.fnmatch(rel, pat) for pat in _globs(kind, config))  # would sync otherwise
               and not any(fnmatch.fnmatch(rel, pat) for pat in config.get("exclude", []))):

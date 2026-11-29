@@ -7,9 +7,10 @@
 - The secrets check also blocks `.env`-style lines whose key names a secret (`DATABASE_PASSWORD=...`,
   `DB_PASS=...`, `export GITHUB_TOKEN=...`, `client_secret: ...`, JSON `"apiKey": "..."`, docker-compose
   `- POSTGRES_PASSWORD=...`), in any memory. Keys are judged by their words, so `tokenizer`, `OLDPWD`,
-  `token_count` and `tokenUrl` are not secrets. References (`$VAR`, `${VAR}`), code (`os.environ[...]`,
-  `token = token_v2`), placeholders and test fixtures without a digit are not flagged. On one real store
-  of 458 files it flags nothing (#62)
+  `token_count`, `tokenUrl` and `secret_ref` are not secrets. INI-style lines with spaces around `=`
+  (`.pypirc`, `.my.cnf`) are caught. References (`$VAR`, `${VAR}`, `op://...`), code (`os.environ[...]`,
+  `token = token_v2`, `{ token: authToken }`), Markdown list prose, placeholders and test fixtures without
+  a digit are not flagged. On one real store of 458 files it flags nothing (#62)
 - `restore --prune` no longer deletes a local file that stopped being a memory (excluded, or a dotfile
   in a skill folder); it stops tracking it instead
 
