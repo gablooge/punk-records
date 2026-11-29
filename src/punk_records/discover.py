@@ -316,7 +316,39 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
                 roots.add(target)
         for r in sorted(roots):
             walk(r)
+        _drop_link_duplicates(root, found, warnings)
     return Scan(sorted(found), dict(sorted(links.items())), sorted(warnings), dict(sorted(followed.items())))
+
+
+def _first_link(root: Path, rel: str) -> str | None:
+    """The first folder on the way to `rel` that is a symlink, as a relative path (None if none)."""
+    path = root
+    for part in PurePosixPath(rel).parts[:-1]:
+        path = path / part
+        if path.is_symlink():
+            return path.relative_to(root).as_posix()
+    return None
+
+
+def _drop_link_duplicates(root: Path, found: set, warnings: set) -> None:
+    """#63: a global folder that links to another one punk syncs (Xcode's ClaudeAgentConfig/agents ->
+    ~/.claude/agents) would be stored twice. A file reached through a linked folder is dropped when the
+    same real file is also reached without one, with one note per link. A link that is the only way
+    to its files (~/.claude -> a dotfiles folder) is left alone."""
+    via = {rel: _first_link(root, rel) for rel in found}
+    direct = {}
+    for rel, link in via.items():
+        if link is None:
+            direct[(root / rel).resolve()] = rel
+    for rel, link in via.items():
+        if link is not None and (root / rel).resolve() in direct:
+            found.discard(rel)
+            target = (root / link).resolve()
+            try:
+                shown = target.relative_to(root.resolve()).as_posix()
+            except ValueError:
+                shown = str(target)
+            warnings.add((link, f"a link to {shown}, which is synced there; not synced twice"))
 
 
 def count_files(root: Path, limit: int) -> int:

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A global folder that links to another one punk syncs (Xcode's `ClaudeAgentConfig/agents` linked to
+  `~/.claude/agents`, or the whole folder linked) is synced once, with a note, instead of every file
+  being stored twice and drifting apart on other machines. A link that is the only way to its files
+  (`~/.claude` linked into a dotfiles folder) is still followed (#63)
 - `punk install-hooks` keeps non-ASCII text in `~/.claude/settings.json` as written, instead of rewriting it as
   `\uXXXX` escapes (#60)
 

@@ -730,6 +730,45 @@ class TestSync(Base):
         self.assertEqual((pb / ".claude" / "skills" / "s" / "notes.md").read_text(), "- shared\n")
         self.assertEqual([x.kind for x in b.restore(prune=True)], [])  # no longer tracked, nothing to say
 
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_a_linked_global_folder_is_synced_once(self):
+        """#63: Xcode's agents folder linked to ~/.claude/agents (or the whole ClaudeAgentConfig linked to
+        ~/.claude) was walked as well, so every file was stored twice and drifted apart on other
+        machines. What a link only duplicates is skipped with one note; a dotfiles-style link that is
+        the only way to a folder is still followed."""
+        home = Path(os.environ["HOME"])
+        xc = home / "Library/Developer/Xcode/CodingAssistant"
+        (home / ".claude/agents").mkdir(parents=True)
+        (home / ".claude/agents/reviewer.md").write_text("- review\n")
+        (home / ".claude/CLAUDE.md").write_text("- mine\n")
+        (xc / "ClaudeAgentConfig").mkdir(parents=True)
+        (xc / "ClaudeAgentConfig/agents").symlink_to(home / ".claude/agents", target_is_directory=True)
+        found = scan(home, "global")
+        self.assertEqual(sorted(found.files), [".claude/CLAUDE.md", ".claude/agents/reviewer.md"])
+        self.assertEqual([(rel, "synced there" in why) for rel, why in found.warnings],
+                         [("Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig/agents", True)])
+        # the whole folder linked: its CLAUDE.md and agents are the same files again
+        (xc / "ClaudeAgentConfig/agents").unlink()
+        (xc / "ClaudeAgentConfig").rmdir()
+        (xc / "ClaudeAgentConfig").symlink_to(home / ".claude", target_is_directory=True)
+        found = scan(home, "global")
+        self.assertEqual(sorted(found.files), [".claude/CLAUDE.md", ".claude/agents/reviewer.md"])
+        self.assertEqual([rel for rel, _ in found.warnings],
+                         ["Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig"])
+        s = Store(self.tmp / "s")
+        s.init()
+        acts = s.save()
+        self.assertIn(("skipped", "Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig"),
+                      [(x.kind, x.rel) for x in acts])
+        self.assertFalse((s.records / "global" / "Library").exists())
+        # dotfiles: ~/.claude is a link into a dotfiles folder, the only way there: still synced
+        (xc / "ClaudeAgentConfig").unlink()
+        shutil.move(str(home / ".claude"), str(home / "dotfiles-claude"))
+        (home / ".claude").symlink_to(home / "dotfiles-claude", target_is_directory=True)
+        found = scan(home, "global")
+        self.assertEqual(sorted(found.files), [".claude/CLAUDE.md", ".claude/agents/reviewer.md"])
+        self.assertEqual(found.warnings, [])
+
     def test_xcode_agent_memories(self):
         """Agents run inside Xcode keep their own config under ~/Library/Developer/Xcode/CodingAssistant
         (Claude Agent, Codex, Gemini); their memories, commands, agents and skills are global memories.
