@@ -91,6 +91,13 @@ class TestSecrets(unittest.TestCase):
             "  AUTH_TOKEN: 'k3y-w1th-d4shes'",
             "STRIPE_PRIVATE_KEY=prv_8a7b6c5d4e",
             "db_pwd=Tr0ub4dor&3x",
+            "DB_PASS=Tr0ub4dor&3",
+            '  "GITHUB_TOKEN": "abc123def456ghi7",',
+            '{"password": "S3cretPassw0rd"}',
+            "  - POSTGRES_PASSWORD=S3cret123",
+            '  - "POSTGRES_PASSWORD=S3cret123"',
+            "authToken: Xy9kLm2pQr7s",
+            '  "apiKey": "k3yValue9876",',
         ]
         for text in secret:
             self.assertEqual([h.kind for h in secrets.scan(text)], ["env-secret"], text)
@@ -120,6 +127,19 @@ class TestSecrets(unittest.TestCase):
             "Tokens: `{default: 1}`",
             "secret = 'secret-value'",
             "  const secret = auth.secret;",
+            # keys that only contain a secret word, camelCase locations, and code (review round 1)
+            "tokenUrl: https://acme.io/v2/token",
+            "secretsDir: /etc/app2",
+            "secretName: tls-cert-2024",
+            "tokenizer: cl100k_base",
+            "token_count: 12345678",
+            "PASSWORD_MIN_LENGTH=12345678",
+            "secret_sha256: 9f86d081884c7d659a2feaa0c55ad015",
+            "OLDPWD=/Users/x/Projects2",
+            "credential.helper=osxkeychain2",
+            "token = token_v2",
+            "password = hashed_pw1",
+            "secret = hmacKey256",
         ]
         for text in fine:
             self.assertEqual(secrets.scan(text), [], text)
@@ -604,7 +624,9 @@ class TestSync(Base):
             (p / rel).write_text("x\n")
         found = scan(p, "project")
         self.assertEqual(sorted(found.files), sorted(keep_project))
-        self.assertEqual(sorted(rel for rel, _ in found.warnings), sorted(skip_project))
+        # .credentials.json under a project's agents/ would not sync anyway (only *.md there): no warning
+        warned = [r for r in skip_project if r != ".claude/agents/.credentials.json"]
+        self.assertEqual(sorted(rel for rel, _ in found.warnings), sorted(warned))
         xc = "Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig"
         keep_global = [".claude/skills/pdf/SKILL.md", f"{xc}/skills/pdf/SKILL.md"]
         skip_global = [".claude/skills/pdf/.env", f"{xc}/skills/pdf/.env", ".claude/commands/.secrets.md"]
@@ -617,6 +639,11 @@ class TestSync(Base):
         # what the store's own exclude covers is not reported either
         self.assertEqual(sorted(rel for rel, _ in scan(home, "global", {"exclude": [".claude/skills/pdf/*"]}).warnings),
                          sorted(r for r in skip_global if not r.startswith(".claude/skills/pdf/")))
+        # nothing to say about .DS_Store, or about a folder the patterns would not take anyway
+        for rel in (".claude/skills/deploy/.DS_Store", "sub/.claude/skills/y/.env"):
+            (p / rel).parent.mkdir(parents=True, exist_ok=True)
+            (p / rel).write_text("x\n")
+        self.assertEqual(sorted(rel for rel, _ in scan(p, "project").warnings), sorted(warned))
         # one already in a store leaves it on the next save
         s = Store(self.tmp / "s")
         s.init(track_global=False)
@@ -632,6 +659,34 @@ class TestSync(Base):
         self.assertIn(("skipped", ".claude/skills/deploy/.env"), [(x.kind, x.rel) for x in acts])
         self.assertFalse(old.exists())
         self.assertTrue((p / ".claude" / "skills" / "deploy" / ".env").is_file())  # local file untouched
+
+    def test_prune_never_deletes_a_file_that_stopped_being_a_memory(self):
+        """When a path becomes a never-memory (an exclude, a dotfile in a skill folder), other machines
+        stop tracking it; `restore --prune` must not delete their local copy (review of #67)."""
+        remote = self.tmp / "remote.git"
+        git("init", "-q", "--bare", str(remote), cwd=self.tmp)
+        a = Store(self.tmp / "a-store")
+        a.init(machine="a", track_global=False)
+        git("remote", "add", "origin", str(remote), cwd=a.root)
+        pa = self.project("a/app")
+        (pa / ".claude" / "skills" / "s").mkdir(parents=True)
+        (pa / ".claude" / "skills" / "s" / "notes.md").write_text("- shared\n")
+        a.track(pa)
+        a.sync()
+        b = Store(self.tmp / "b-store")
+        b.init(str(remote), machine="b", track_global=False)
+        pb = self.project("b/app")
+        b.track(pb)
+        b.sync()
+        self.assertTrue((pb / ".claude" / "skills" / "s" / "notes.md").is_file())
+        (a.root / "punk.json").write_text(json.dumps({"include": [], "exclude": [".claude/skills/s/*"]}))
+        a.git("add", "-A")
+        a.git("commit", "-qm", "exclude it")
+        a.sync()
+        b.sync()
+        b.restore(prune=True)
+        self.assertEqual((pb / ".claude" / "skills" / "s" / "notes.md").read_text(), "- shared\n")
+        self.assertEqual([x.kind for x in b.restore(prune=True)], [])  # no longer tracked, nothing to say
 
     def test_xcode_agent_memories(self):
         """Agents run inside Xcode keep their own config under ~/Library/Developer/Xcode/CodingAssistant

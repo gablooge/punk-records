@@ -27,13 +27,24 @@ _COMPILED = [(name, re.compile(rx)) for name, rx in PATTERNS]
 # `KEY=value` / `KEY: value` lines (.env files, YAML, shell exports) whose key names a secret (#62).
 # The generic pattern above needs a word boundary before the key, so it misses DATABASE_PASSWORD or
 # GITHUB_TOKEN, and a 16-character value, so it misses most passwords.
-_ENV_LINE = re.compile(r"(?m)^[ \t]*(?:export[ \t]+)?(?P<key>[A-Za-z_][A-Za-z0-9_.-]*)[ \t]*[:=][ \t]*"
-                       r"[\"']?(?P<value>[^\s\"']{8,})")
-_SECRET_KEY = re.compile(r"(?i)api[_.-]?key|secret|token|passw(?:or)?d|pwd|private[_.-]?key|credential"
-                         r"|access[_.-]?key")
-# Keys that name where a secret is, or something about it, rather than the secret itself.
-_NOT_A_SECRET = re.compile(r"(?i)[_.-](?:url|uri|path|file|dir|name|host|port|endpoint|id|type|expiry|"
-                           r"expires|ttl|header)$")
+# Also JSON (`"KEY": "value"`, `{"key": ...}`) and docker-compose list items (`- KEY=value`).
+_ENV_LINE = re.compile(r"(?m)^[ \t]*(?:[-{,][ \t]*)?(?:export[ \t]+)?[\"']?(?P<key>[A-Za-z_][A-Za-z0-9_.-]*)[\"']?"
+                       r"(?P<sp1>[ \t]*)(?P<sep>[:=])(?P<sp2>[ \t]*)(?P<q>[\"']?)(?P<value>[^\s\"']{8,})")
+# A key is judged by its words (snake_case, kebab, dotted and camelCase split): DB_PASS and authToken
+# name a secret; tokenizer, OLDPWD and token_count do not.
+_SECRET_WORDS = {"pass", "passwd", "password", "pwd", "secret", "secrets", "token", "credential",
+                 "credentials", "apikey"}
+_SECRET_PAIRS = {("api", "key"), ("private", "key"), ("access", "key"), ("secret", "key"), ("auth", "key")}
+# A last word that names where a secret is, or something about it, rather than the secret itself.
+_NOT_A_SECRET = re.compile(r"url|uri|path|file|dir|name|host|port|endpoint|id|type|expiry|expires|ttl|header"
+                           r"|count|length|len|min|max|hash|sha\d*|md5|lifetime|helper|size|limit")
+
+
+def _secret_key(key: str) -> bool:
+    words = [w for w in re.split(r"[_.\-]+", re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key).lower()) if w]
+    if not words or _NOT_A_SECRET.fullmatch(words[-1]):
+        return False
+    return any(w in _SECRET_WORDS for w in words) or any(p in _SECRET_PAIRS for p in zip(words, words[1:]))
 _LITERALS = {"true", "false", "null", "none", "undefined"}
 # Code rather than a value: a call, an index, a statement end, or a dotted name (os.environ, page.token).
 _CODE = re.compile(r"[()\[\]{};,`=]|^[A-Za-z_]\w*(?:\.\w+)+$")
@@ -83,8 +94,11 @@ def scan(text: str) -> list[Hit]:
             hits.append(Hit(name, text.count("\n", 0, s) + 1, s, e))
     for m in _ENV_LINE.finditer(text):
         key, value = m.group("key"), m.group("value")
-        if not _SECRET_KEY.search(key) or _NOT_A_SECRET.search(key):
+        if not _secret_key(key):
             continue
+        if (m.group("sep") == "=" and m.group("sp1") and m.group("sp2") and not m.group("q")
+                and re.fullmatch(r"[A-Za-z_]\w*", value)):
+            continue  # `token = token_v2`: code assigning one name to another
         if value[0] in "$<{" or value.lower() in _LITERALS or _placeholder(value):
             continue  # a reference (${VAR}, $VAR), a <placeholder>, or documentation
         if _CODE.search(value) or not _looks_real(value):

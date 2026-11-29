@@ -5,9 +5,13 @@
 - Dotfiles inside skill, command and agent folders (`.env`, `.credentials.json`, ...) are never synced, and
   are reported as skipped; a store that already holds one loses it on the next save (#62)
 - The secrets check also blocks `.env`-style lines whose key names a secret (`DATABASE_PASSWORD=...`,
-  `export GITHUB_TOKEN=...`, `client_secret: ...`), in any memory. References (`$VAR`, `${VAR}`), code
-  (`os.environ[...]`, `process.env.X`), placeholders and test fixtures without a digit are not flagged.
-  On one real store of 458 files it flags nothing (#62)
+  `DB_PASS=...`, `export GITHUB_TOKEN=...`, `client_secret: ...`, JSON `"apiKey": "..."`, docker-compose
+  `- POSTGRES_PASSWORD=...`), in any memory. Keys are judged by their words, so `tokenizer`, `OLDPWD`,
+  `token_count` and `tokenUrl` are not secrets. References (`$VAR`, `${VAR}`), code (`os.environ[...]`,
+  `token = token_v2`), placeholders and test fixtures without a digit are not flagged. On one real store
+  of 458 files it flags nothing (#62)
+- `restore --prune` no longer deletes a local file that stopped being a memory (excluded, or a dotfile
+  in a skill folder); it stops tracking it instead
 
 ## 0.7.0 - 2026-11-29
 

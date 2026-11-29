@@ -276,7 +276,9 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
             return
         if full.is_file() and is_memory_path(rel, kind, config) and _is_text(full):
             found.add(rel)
-        elif (full.is_file() and _tool_dotfile(PurePosixPath(rel).parts) and TRASH not in rel.split("/")
+        elif (full.is_file() and full.name != ".DS_Store" and _tool_dotfile(PurePosixPath(rel).parts)
+              and TRASH not in rel.split("/")
+              and any(fnmatch.fnmatch(rel, pat) for pat in _globs(kind, config))  # would sync otherwise
               and not any(fnmatch.fnmatch(rel, pat) for pat in config.get("exclude", []))):
             warnings.add((rel, SKIPPED_DOTFILE))  # what the store excludes is not worth a word
 
