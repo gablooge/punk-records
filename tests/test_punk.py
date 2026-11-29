@@ -117,6 +117,7 @@ class TestSecrets(unittest.TestCase):
             # an unencoded @ in the password, and a percent-encoded first character (review round 5)
             "DB_PASSWORD=postgres://app:p@ssw0rd99@db:5432/app",
             "DB_PASSWORD=postgres://u:%40S3cretPw9@h/db",
+            "DB_PASSWORD=postgres://u:S3cretPw9:x@h/db",  # a : in the password (review round 6)
         ]
         for text in secret:
             self.assertEqual([h.kind for h in secrets.scan(text)], ["env-secret"], text)
@@ -168,11 +169,20 @@ class TestSecrets(unittest.TestCase):
             "DB_PASSWORD=postgres://u:%(pw)s@h/db",
             "DB_PASSWORD=postgres://u:%DB_PASS2%@h/db",  # only the template check refuses this one
             "secret_link: https://x.io/a:S3cretPw9@c",
+            "DB_PASSWORD=postgres://u:pw@h?x=S3cretPw9@y",  # an @ in the query is not the password
             "secretKeyRef: abc-key-2",
             "secret_ref: vault/kv/app2",
         ]
         for text in fine:
             self.assertEqual(secrets.scan(text), [], text)
+
+    def test_env_secret_scan_stays_linear(self):
+        """A long value of colons after :// once took 42 s for 100k characters (review of #67)."""
+        import time
+        for value in ("x://" + ":" * 100_000, "a://" + "a:" * 50_000, "x://u:" + "@" * 100_000):
+            start = time.monotonic()
+            secrets.scan(f"DB_PASSWORD={value}\n")
+            self.assertLess(time.monotonic() - start, 2.0, value[:12])
 
     def test_generic_secret_ignores_placeholders(self):
         placeholders = [

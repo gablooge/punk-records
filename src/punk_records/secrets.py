@@ -53,7 +53,9 @@ def _secret_key(key: str) -> bool:
 _LITERALS = {"true", "false", "null", "none", "undefined"}
 # redis://:pw@host, mysql://user:pw@host. Like urlsplit, the password runs to the last @ before the
 # host, so p@ssw0rd99 in postgres://app:p@ssw0rd99@db/app is read whole.
-_URL_CREDENTIALS = re.compile(r"://[^/\s@]*:(?P<pw>[^/\s]+)@[^/\s@]*(?=[/?#\s]|$)")
+# The user part stops at its first `:`, so a long run of colons cannot backtrack (once 42 s for 100k
+# characters), and a `:` in the password is kept, as urlsplit keeps it. `?` and `#` end the password.
+_URL_CREDENTIALS = re.compile(r"://[^/\s@:]*:(?P<pw>[^/\s?#]+)@[^/\s@?#]*(?=[/?#\s]|$)")
 _TEMPLATE = re.compile(r"%\(\w+\)s|%\w+%")  # %(pw)s, %PASSWORD%
 # Code rather than a value: a call, an index, a statement end, or a dotted name (os.environ, page.token).
 _CODE = re.compile(r"[()\[\]{};,`=]|^[A-Za-z_]\w*(?:\.\w+)+$")
