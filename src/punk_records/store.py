@@ -33,7 +33,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse
 
 from . import secrets
-from .discover import AUTO_MEMORY, auto_memory_dir, followed_target, is_memory_path, local_path, scan
+from .discover import AUTO_MEMORY, auto_memory_dir, followed_target, is_memory_path, local_path, never_memory, scan
 
 GLOBAL_ID = "global"
 
@@ -668,6 +668,16 @@ class Store:
                         del synced[rel]
                 else:
                     actions.append(Action("conflict", sid, rel, "deleted here but changed in the store"))
+            # Files another machine saved that are never memories (trash, backups, the store's
+            # excludes): an older punk may have saved them, and nobody else would ever remove them.
+            for target in sorted(dest.rglob("*")) if dest.is_dir() else ():
+                rel = target.relative_to(dest).as_posix()
+                if target.is_file() and rel not in found_set and never_memory(rel, cfg):
+                    actions.append(Action("delete", sid, rel, "never a memory"))
+                    if not dry_run:
+                        target.unlink()
+                        _prune_empty_dirs(target.parent, self.records)
+                        synced.pop(rel, None)
             actions.extend(self._save_links(sid, local_links, state, force=force, dry_run=dry_run))
         if not dry_run:
             self.save_state(state)

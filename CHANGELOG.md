@@ -3,12 +3,15 @@
 ## Unreleased
 
 - Encrypted remotes: a machine that joined with its own key encrypted its first push to that key
-  only, so every other machine lost access to the remote. A machine that would encrypt to fewer keys
-  than the remote it pulled now holds its push back (exit 2, with the keys to add) and still pulls
-  and restores
+  only, so every other machine lost access to the remote. Each push now also writes
+  `punk-records.recipients`, the public keys the bundle is encrypted to, and a machine that would drop
+  one of them holds its push back (exit 2, naming the keys) and still pulls and restores. Bundles
+  pushed before the list are checked by their number of keys. punk never encrypts to a key it read
+  from the remote
 - Never synced as memories: anything in a `.trash` folder (Claude Code's deleted skills, about 1,850
   files on two real machines) and the `.punk-bak` copies `restore --force` leaves, which `skills/*`
-  used to pick up
+  used to pick up. Such files already in a store, and files the store's `exclude` now matches, are
+  removed from it by the next save on any machine tracking that satellite (local files untouched)
 - Xcode: memories, commands, agents and skills of the agents run inside Xcode (Claude Agent,
   Codex, Gemini, under `~/Library/Developer/Xcode/CodingAssistant/`) are part of the global
   satellite (Gemini's also as `gemini/.gemini/GEMINI.md`); Xcode's MCP list and the agents'

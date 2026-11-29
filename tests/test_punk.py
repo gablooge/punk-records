@@ -347,6 +347,40 @@ class TestSync(Base):
         for rel in never:
             self.assertFalse(is_memory_path(rel, "global"), rel)
 
+    def test_trash_saved_by_another_machine_leaves_the_store(self):
+        """An older punk saved trash into the store; a newer machine that pulls it removes it from
+        the store on its next save instead of reporting it as blocked on every sync."""
+        remote = self.tmp / "remote.git"
+        git("init", "-q", "--bare", str(remote), cwd=self.tmp)
+        a = Store(self.tmp / "a-store")
+        a.init(machine="a", track_global=False)
+        git("remote", "add", "origin", str(remote), cwd=a.root)
+        pa = self.project("a/app")
+        (pa / "CLAUDE.md").write_text("- rules\n")
+        sid = a.track(pa)
+        a.sync()
+        junk = a.records / sid / ".claude" / "skills" / ".trash" / "1-x" / "lint" / "SKILL.md"
+        junk.parent.mkdir(parents=True)
+        junk.write_text("# deleted skill\n")
+        newer = a.records / sid / "docs" / "agents.md"  # not a memory path to this version of punk:
+        newer.parent.mkdir(parents=True)  # a newer one may know it, so it must stay in the store
+        newer.write_text("- from a newer punk\n")
+        a.git("add", "-A")
+        a.git("commit", "-qm", "an older punk saved its trash")
+        a.git("push", "-q", "origin", "HEAD")
+        b = Store(self.tmp / "b-store")
+        b.init(str(remote), machine="b", track_global=False)
+        pb = self.project("b/app")
+        b.track(pb)
+        acts = b.sync()
+        blocked = [x.rel for x in acts if x.kind == "blocked"]
+        self.assertEqual(blocked, ["docs/agents.md"])  # unknown here: reported, kept, not deleted
+        self.assertIn(("delete", ".claude/skills/.trash/1-x/lint/SKILL.md"), [(x.kind, x.rel) for x in acts])
+        self.assertFalse((b.records / sid / ".claude" / "skills" / ".trash").exists())
+        self.assertTrue((b.records / sid / "docs" / "agents.md").is_file())
+        self.assertEqual([(x.kind, x.rel) for x in b.sync()], [("blocked", "docs/agents.md")])
+        self.assertFalse((pb / ".claude").exists())  # never restored here
+
     def test_xcode_agent_memories(self):
         """Agents run inside Xcode keep their own config under ~/Library/Developer/Xcode/CodingAssistant
         (Claude Agent, Codex, Gemini); their memories, commands, agents and skills are global memories.
@@ -2132,7 +2166,10 @@ class TestEncryption(Base):
         if os.name != "nt":
             self.assertEqual(self.key_a.stat().st_mode & 0o777, 0o600)
         a.sync()
-        self.assertEqual(self.remote_files(), ["punk-records.bundle.age"])
+        self.assertEqual(self.remote_files(), ["punk-records.bundle.age", "punk-records.recipients"])
+        keys = subprocess.run(["git", "--git-dir", str(self.remote), "cat-file", "blob",
+                               "main:punk-records.recipients"], capture_output=True, text=True).stdout
+        self.assertEqual(keys.split(), [self.crypt(a).public_key()])
         blob = subprocess.run(["git", "--git-dir", str(self.remote), "cat-file", "blob",
                                "main:punk-records.bundle.age"], capture_output=True).stdout
         self.assertTrue(blob.startswith(b"age-encryption.org/v1"))
@@ -2277,7 +2314,7 @@ class TestEncryption(Base):
         with self.assertRaises(NeedsAttention) as e:
             b.sync()
         self.assertIn("add-recipient", str(e.exception))
-        self.assertIn("2 keys", str(e.exception))
+        self.assertIn(pub_a, str(e.exception))  # names the key a push would drop
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = cli.main(["--home", str(b.root), "sync"])
@@ -2290,13 +2327,39 @@ class TestEncryption(Base):
         os.environ["PUNK_AGE_KEY"] = str(self.key_a)
         a.sync()  # a can still read the remote
 
+        # Adding another key instead of a's makes the counts equal but still drops a: held back,
+        # naming the key that is missing.
+        os.environ["PUNK_AGE_KEY"] = str(self.tmp / "keys" / "c.key")
+        pub_c = self.crypt(Store(self.tmp / "c-store")).public_key()
         os.environ["PUNK_AGE_KEY"] = str(key_b)
+        self.crypt(b).add_recipient(pub_c)
+        with self.assertRaises(NeedsAttention) as e:
+            b.sync()
+        self.assertIn(pub_a, str(e.exception))
+        self.assertNotIn(pub_c, str(e.exception))
         self.crypt(b).add_recipient(pub_a)
-        b.sync()  # encrypts to both keys now
+        b.sync()  # encrypts to a's, b's and c's keys now
         os.environ["PUNK_AGE_KEY"] = str(self.key_a)
+        with self.assertRaises(NeedsAttention) as e:  # a would drop c, which b added
+            a.sync()
+        self.assertIn(pub_c, str(e.exception))
+        self.assertEqual((pa / "AGENTS.md").read_text(), "from b\n")  # restored all the same
+        self.crypt(a).add_recipient(pub_c)
         a.sync()
-        self.assertEqual((pa / "AGENTS.md").read_text(), "from b\n")
         self.assertEqual(sid, b.satellite_for(pb))
+
+    def test_a_bundle_without_a_key_list_falls_back_to_the_count(self):
+        """Bundles pushed before the key list have only their stanza count to go by."""
+        from punk_records.crypt import PushWithheld
+        a, _ = self.machine("a")
+        c = self.crypt(a)
+        c.public_key()
+        c.readers, c.remote_keys = 2, None
+        with self.assertRaises(PushWithheld) as e:
+            c._check_readers()
+        self.assertIn("2 keys", str(e.exception))
+        c.readers = 1
+        c._check_readers()  # one key, this machine's: fine
 
     def test_readers_counts_only_x25519_stanzas(self):
         from punk_records.crypt import _readers
@@ -2330,7 +2393,7 @@ class TestEncryption(Base):
         from punk_records import hooks
         code, _, err = hooks.run(a, "session-end", json.dumps({"cwd": str(pa)}))
         self.assertEqual(code, 0, err)
-        self.assertEqual(self.remote_files(), ["punk-records.bundle.age"])
+        self.assertEqual(self.remote_files(), ["punk-records.bundle.age", "punk-records.recipients"])
 
     def test_missing_age_needs_a_person(self):
         """#49, #50: without age on PATH, start restores from the local store and end saves locally;

@@ -109,14 +109,15 @@ punk encrypt init git@github.com:you/my-punk-records.git   # makes ~/.config/pun
 punk sync
 ```
 
-Your store stays plain text on each machine; the remote only ever holds one file,
-`punk-records.bundle.age`, replaced on every push. On another machine, copy `~/.config/punk/age.key`
+Your store stays plain text on each machine; the remote only ever holds `punk-records.bundle.age`,
+replaced on every push, and `punk-records.recipients`, the public keys it is encrypted to. On another machine, copy `~/.config/punk/age.key`
 (keep it private and backed up; without it the remote cannot be read) and run
 `punk init --encrypted <url>`. A machine can also keep its own key: run
 `punk encrypt add-recipient <its age1... public key>` on a machine that can already read the remote,
 then sync there, and on the new machine add the keys of the machines already reading it (`punk encrypt
-add-recipient` there too). Until a machine encrypts to as many keys as the remote it pulled, it pulls
-and restores but does not push (exit 2), so it never locks the others out. `punk encrypt status` shows
+add-recipient` there too). Until a machine encrypts to every key the remote it pulled is encrypted to, it
+pulls and restores but does not push (exit 2), so it never locks the others out; it names the missing
+keys, and you add only the ones you can match on your own machines. `punk encrypt status` shows
 the key and recipients. If an encrypted store also has a plain git remote, `punk sync` refuses to run
 rather than push anything unencrypted.
 
