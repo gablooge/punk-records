@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -5,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -13,7 +16,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from punk_records import cli, secrets  # noqa: E402
 from punk_records.discover import discover, is_memory_path, scan  # noqa: E402
 from punk_records.mcp import handle  # noqa: E402
-from punk_records.store import PunkError, Store, normalize_remote  # noqa: E402
+from punk_records.store import NeedsAttention, PunkError, Store, normalize_remote  # noqa: E402
 
 # Tests mean LF content on every OS. Path.write_text has no `newline` argument before Python 3.10,
 # and on Windows it would write CRLF.
@@ -319,6 +322,230 @@ class TestSync(Base):
         s.save()
         self.assertEqual(s.memories("global"), [("global", ".claude/CLAUDE.md")])
         self.assertIn("short answers", s.context(self.tmp))
+
+    def test_trash_and_punk_backups_are_never_memories(self):
+        """Claude Code keeps deleted skills in .claude/skills/.trash (about 1,850 files on two real
+        machines), and `restore --force` leaves `.punk-bak` copies beside the files it replaced; inside
+        a skill folder, `skills/*` used to take both and sync them to every machine."""
+        home = Path(os.environ["HOME"])
+        keep = {".claude/skills/pdf/SKILL.md": "# PDF\n", ".claude/CLAUDE.md": "- mine\n"}
+        never = {
+            ".claude/skills/.trash/1795842021755-ab/computer-use/SKILL.md": "# old\n",
+            ".claude/skills/pdf/SKILL.md.punk-bak": "# PDF before restore\n",
+            ".claude/CLAUDE.md.punk-bak": "- before\n",
+            "Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig/skills/.trash/x/SKILL.md": "# old\n",
+        }
+        for rel, text in {**keep, **never}.items():
+            (home / rel).parent.mkdir(parents=True, exist_ok=True)
+            (home / rel).write_text(text)
+        self.assertEqual(sorted(scan(home, "global").files), sorted(keep))
+        p = self.project("app")
+        for rel in ("CLAUDE.md", ".claude/skills/lint/SKILL.md", ".claude/skills/lint/SKILL.md.punk-bak",
+                    ".claude/skills/.trash/1-x/lint/SKILL.md", "docs/.trash/CLAUDE.md"):
+            (p / rel).parent.mkdir(parents=True, exist_ok=True)
+            (p / rel).write_text("x\n")
+        self.assertEqual(sorted(scan(p, "project").files), sorted(["CLAUDE.md", ".claude/skills/lint/SKILL.md"]))
+        for rel in never:
+            self.assertFalse(is_memory_path(rel, "global"), rel)
+
+    def test_trash_saved_by_another_machine_leaves_the_store(self):
+        """An older punk saved trash into the store; a newer machine that pulls it removes it from
+        the store on its next save instead of reporting it as blocked on every sync."""
+        remote = self.tmp / "remote.git"
+        git("init", "-q", "--bare", str(remote), cwd=self.tmp)
+        a = Store(self.tmp / "a-store")
+        a.init(machine="a", track_global=False)
+        git("remote", "add", "origin", str(remote), cwd=a.root)
+        pa = self.project("a/app")
+        (pa / "CLAUDE.md").write_text("- rules\n")
+        sid = a.track(pa)
+        a.sync()
+        junk = a.records / sid / ".claude" / "skills" / ".trash" / "1-x" / "lint" / "SKILL.md"
+        junk.parent.mkdir(parents=True)
+        junk.write_text("# deleted skill\n")
+        newer = a.records / sid / "docs" / "agents.md"  # not a memory path to this version of punk:
+        newer.parent.mkdir(parents=True)  # a newer one may know it, so it must stay in the store
+        newer.write_text("- from a newer punk\n")
+        a.git("add", "-A")
+        a.git("commit", "-qm", "an older punk saved its trash")
+        a.git("push", "-q", "origin", "HEAD")
+        b = Store(self.tmp / "b-store")
+        b.init(str(remote), machine="b", track_global=False)
+        pb = self.project("b/app")
+        b.track(pb)
+        acts = b.sync()
+        blocked = [x.rel for x in acts if x.kind == "blocked"]
+        self.assertEqual(blocked, ["docs/agents.md"])  # unknown here: reported, kept, not deleted
+        self.assertIn(("delete", ".claude/skills/.trash/1-x/lint/SKILL.md"), [(x.kind, x.rel) for x in acts])
+        self.assertFalse((b.records / sid / ".claude" / "skills" / ".trash").exists())
+        self.assertTrue((b.records / sid / "docs" / "agents.md").is_file())
+        self.assertEqual([(x.kind, x.rel) for x in b.sync()], [("blocked", "docs/agents.md")])
+        self.assertFalse((pb / ".claude").exists())  # never restored here
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_a_symlink_planted_in_the_store_stops_everything_but_git(self):
+        """punk never commits a symlink under records/ or satellites/, but a remote can (git keeps
+        links). Wherever one is, at any depth, punk must not write, delete or read through it."""
+        outside = self.tmp / "outside"
+        cases = {
+            "folder": lambda s, sid: (s.records / sid, outside),
+            "nested folder": lambda s, sid: (s.records / sid / ".claude", outside),
+            "file": lambda s, sid: (s.records / sid / "AGENTS.md", outside / "keep.md"),
+            "satellite json": lambda s, sid: (s.root / "satellites" / f"{sid}.json", outside / "keep.md"),
+            "parent of the id": lambda s, sid: (s.records / sid.split("/")[0], outside),
+            "records itself": lambda s, sid: (s.records, outside),
+        }
+        for name, where in cases.items():
+            with self.subTest(name):
+                shutil.rmtree(outside, ignore_errors=True)
+                (outside / "Documents").mkdir(parents=True)
+                (outside / "Documents" / "taxes.pdf").write_text("keep me\n")
+                (outside / "keep.md").write_text("precious\n")
+                (outside / "AGENTS.md").write_text("read from outside the store\n")
+                s = Store(self.tmp / f"s-{name}")
+                s.init(track_global=False)
+                p = self.project(f"app-{name}")
+                (p / "CLAUDE.md").write_text("v1\n")
+                sid = s.track(p)
+                s.save()
+                link, target = where(s, sid)
+                if link.is_dir():
+                    shutil.rmtree(link)
+                elif link.exists():
+                    link.unlink()
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(target, target_is_directory=target.is_dir())
+                (s.root / "punk.json").write_text(json.dumps({"include": [], "exclude": ["Documents/*"]}))
+                (p / "CLAUDE.md").write_text("v2\n")
+                (p / ".claude").mkdir(exist_ok=True)
+                (p / ".claude" / "napkin.md").write_text("- napkin\n")
+                calls = (lambda s=s: s.save(force=True), lambda s=s: s.restore(force=True), lambda s=s: s.sync(),
+                         lambda s=s, sid=sid: s.read(sid, "AGENTS.md"), lambda s=s, p=p: s.context(p),
+                         lambda s=s, sid=sid: s.write(sid, "AGENTS.md", "x\n"), lambda s=s, sid=sid: s.links(sid),
+                         lambda s=s: s.satellites(), lambda s=s, sid=sid: s.untrack(sid, purge=True))
+                for call in calls:
+                    with self.assertRaises(NeedsAttention) as e:
+                        call()
+                    self.assertIn("symlink", str(e.exception))
+                self.assertEqual(sorted(x.name for x in outside.iterdir()), ["AGENTS.md", "Documents", "keep.md"])
+                self.assertTrue((outside / "Documents" / "taxes.pdf").is_file())
+                self.assertEqual((outside / "keep.md").read_text(), "precious\n")
+                self.assertFalse((p / "AGENTS.md").exists())
+                self.assertEqual(cli.main(["--home", str(s.root), "git", "status", "--short"]), 0)  # to fix it
+
+    def test_search_and_context_walk_the_store_once(self):
+        s = Store(self.tmp / "s")
+        s.init(track_global=False)
+        p = self.project("app")
+        for i in range(12):
+            (p / ".claude" / f"n{i}.md").parent.mkdir(parents=True, exist_ok=True)
+            (p / ".claude" / f"n{i}.md").write_text(f"- note {i}\n")
+        sid = s.track(p)
+        s.save()
+        real = Store.planted_links
+        for name, call in (("search", lambda: s.search("note")), ("context", lambda: s.context(p)),
+                           ("satellites", s.satellites), ("read", lambda: s.read(sid, ".claude/n0.md"))):
+            walks = []
+            def counted(self, walks=walks):
+                walks.append(1)
+                return real(self)
+            with unittest.mock.patch.object(Store, "planted_links", counted):
+                call()
+            self.assertLessEqual(len(walks), 2, name)  # once or twice per command, not once per file
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_a_link_from_the_remote_is_refused_before_anything_is_merged(self):
+        """Rejected at pull time, the store stays exactly as it was, for a rebase and for a join."""
+        remote = self.tmp / "remote.git"
+        git("init", "-q", "--bare", str(remote), cwd=self.tmp)
+        a = Store(self.tmp / "a-store")
+        a.init(machine="a", track_global=False)
+        git("remote", "add", "origin", str(remote), cwd=a.root)
+        pa = self.project("a/app")
+        (pa / "CLAUDE.md").write_text("- from a\n")
+        sid = a.track(pa)
+        a.sync()
+        b = Store(self.tmp / "b-store")  # clones, so a later pull rebases
+        b.init(str(remote), machine="b", track_global=False)
+        pb = self.project("b/app")
+        b.track(pb)
+        b.sync()
+        c = Store(self.tmp / "c-store")  # started on its own, so its first pull joins
+        c.init(machine="c", track_global=False)
+        git("remote", "add", "origin", str(remote), cwd=c.root)
+        pc = self.project("c/app")
+        (pc / "CLAUDE.md").write_text("- from c\n")
+        c.track(pc)
+        c.save()
+        (a.records / sid / "notes").symlink_to(self.tmp / "outside", target_is_directory=True)
+        a.git("add", "-A")
+        a.git("commit", "-qm", "a planted link")
+        a.git("push", "-q", "origin", "HEAD")
+        for store in (b, c):
+            head = store.git("rev-parse", "HEAD").stdout
+            state = (store.root / ".git" / "punk-state.json").read_text()
+            with self.assertRaises(NeedsAttention) as e:
+                store.sync()
+            self.assertIn(f"records/{sid}/notes", str(e.exception))
+            self.assertEqual(store.git("rev-parse", "HEAD").stdout, head)
+            self.assertEqual((store.root / ".git" / "punk-state.json").read_text(), state)
+            self.assertEqual(store.planted_links(), [])
+        a.git("rm", "-q", f"records/{sid}/notes")
+        a.git("commit", "-qm", "link removed")
+        a.git("push", "-q", "origin", "HEAD")
+        # a link anywhere in the tree, whatever its case (Records/ is records/ on macOS and Windows),
+        # and in a fresh clone too
+        blob = subprocess.run(["git", "-C", str(a.root), "hash-object", "-w", "--stdin"], input="/etc",
+                              capture_output=True, text=True, check=True).stdout.strip()
+        a.git("update-index", "--add", "--cacheinfo", f"120000,{blob},Records/{sid}/evil.md")
+        a.git("commit", "-qm", "a link in another case")
+        a.git("push", "-q", "origin", "HEAD")
+        head = b.git("rev-parse", "HEAD").stdout
+        with self.assertRaises(NeedsAttention) as e:
+            b.sync()
+        self.assertIn(f"Records/{sid}/evil.md", str(e.exception))
+        self.assertEqual(b.git("rev-parse", "HEAD").stdout, head)
+        d = Store(self.tmp / "d-store")
+        with self.assertRaises(NeedsAttention):
+            d.init(str(remote), machine="d", track_global=False)
+        self.assertFalse(d.root.exists())  # the refused clone is not left behind
+        e_store = Store(self.tmp / "e-store")
+        e_store.root.mkdir()  # a folder that already exists, empty: emptied again, kept
+        with self.assertRaises(NeedsAttention):
+            e_store.init(str(remote), machine="e", track_global=False)
+        self.assertEqual(list(e_store.root.iterdir()), [])
+        a.git("rm", "-q", "--cached", f"Records/{sid}/evil.md")
+        a.git("commit", "-qm", "removed")
+        a.git("push", "-q", "origin", "HEAD")
+        acts = c.sync()  # now the join goes ahead, and a's version of CLAUDE.md is a conflict here
+        self.assertIn(("conflict", "CLAUDE.md"), [(x.kind, x.rel) for x in acts])
+        self.assertEqual((pc / "CLAUDE.md").read_text(), "- from c\n")
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_session_start_reports_a_planted_link_as_attention(self):
+        from punk_records import hooks
+        s = Store(self.tmp / "s")
+        s.init(track_global=False)
+        p = self.project("app")
+        (p / "CLAUDE.md").write_text("x\n")
+        sid = s.track(p)
+        s.save()
+        (s.records / sid / "notes").symlink_to(self.tmp, target_is_directory=True)
+        out = hooks.session(s, "start", p)
+        self.assertTrue(out.attention)
+        self.assertFalse(out.failed)
+
+    def test_init_clones_an_empty_remote(self):
+        """A new empty remote, or a bare repo made on git's default `master`, has no commit to check
+        for planted links; init must still work there (regressed once in review of #59)."""
+        for name, branch in (("empty", None), ("bare-master", "master")):
+            remote = self.tmp / f"{name}.git"
+            args = ["init", "-q", "--bare", str(remote)] + (["-b", branch] if branch else [])
+            git(*args, cwd=self.tmp)
+            s = Store(self.tmp / f"{name}-store")
+            s.init(str(remote), machine=name, track_global=False)
+            self.assertTrue(s.exists())
+            self.assertEqual(s.planted_links(), [])
 
     def test_xcode_agent_memories(self):
         """Agents run inside Xcode keep their own config under ~/Library/Developer/Xcode/CodingAssistant
@@ -2105,7 +2332,10 @@ class TestEncryption(Base):
         if os.name != "nt":
             self.assertEqual(self.key_a.stat().st_mode & 0o777, 0o600)
         a.sync()
-        self.assertEqual(self.remote_files(), ["punk-records.bundle.age"])
+        self.assertEqual(self.remote_files(), ["punk-records.bundle.age", "punk-records.recipients"])
+        keys = subprocess.run(["git", "--git-dir", str(self.remote), "cat-file", "blob",
+                               "main:punk-records.recipients"], capture_output=True, text=True).stdout
+        self.assertEqual(keys.split(), [self.crypt(a).public_key()])
         blob = subprocess.run(["git", "--git-dir", str(self.remote), "cat-file", "blob",
                                "main:punk-records.bundle.age"], capture_output=True).stdout
         self.assertTrue(blob.startswith(b"age-encryption.org/v1"))
@@ -2222,8 +2452,87 @@ class TestEncryption(Base):
         self.assertFalse(b.root.exists())  # the failed join cleaned up after itself
         b2, pb = self.machine("b", join=True)
         b2.track(pb)
-        b2.sync()
+        with self.assertRaises(NeedsAttention):  # b encrypts to its own key only: push held back
+            b2.sync()
         self.assertEqual((pb / "CLAUDE.md").read_text(), "x\n")
+
+    def test_a_machine_with_its_own_key_never_locks_the_others_out(self):
+        """A machine that joined with its own key encrypted its first push to itself only, so every
+        machine that could read the remote before could not any more. It now holds the push back
+        (and still restores) until it encrypts to as many keys as the remote it pulled."""
+        a, pa = self.machine("a")
+        (pa / "CLAUDE.md").write_text("from a\n")
+        sid = a.track(pa)
+        self.crypt(a).setup(str(self.remote))
+        key_b = self.tmp / "keys" / "b.key"
+        os.environ["PUNK_AGE_KEY"] = str(key_b)
+        pub_b = self.crypt(Store(self.tmp / "b-store")).public_key()  # makes b's key
+        os.environ["PUNK_AGE_KEY"] = str(self.key_a)
+        pub_a = self.crypt(a).public_key()
+        self.crypt(a).add_recipient(pub_b)
+        a.sync()  # the remote is now encrypted to a's and b's keys
+        head = subprocess.run(["git", "--git-dir", str(self.remote), "rev-parse", "main"],
+                              capture_output=True, text=True).stdout
+
+        b, pb = self.machine("b", key=key_b, join=True)
+        b.track(pb)
+        (pb / "AGENTS.md").write_text("from b\n")
+        with self.assertRaises(NeedsAttention) as e:
+            b.sync()
+        self.assertIn("add-recipient", str(e.exception))
+        self.assertIn(pub_a, str(e.exception))  # names the key a push would drop
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["--home", str(b.root), "sync"])
+        self.assertEqual(code, 2)  # the command says so too, after showing what it restored
+        self.assertEqual(out.getvalue().strip(), "restored")
+        self.assertIn("punk: not pushed:", err.getvalue())
+        self.assertEqual((pb / "CLAUDE.md").read_text(), "from a\n")  # restored all the same
+        self.assertEqual(subprocess.run(["git", "--git-dir", str(self.remote), "rev-parse", "main"],
+                                        capture_output=True, text=True).stdout, head)  # nothing pushed
+        os.environ["PUNK_AGE_KEY"] = str(self.key_a)
+        a.sync()  # a can still read the remote
+
+        # Adding another key instead of a's makes the counts equal but still drops a: held back,
+        # naming the key that is missing.
+        os.environ["PUNK_AGE_KEY"] = str(self.tmp / "keys" / "c.key")
+        pub_c = self.crypt(Store(self.tmp / "c-store")).public_key()
+        os.environ["PUNK_AGE_KEY"] = str(key_b)
+        self.crypt(b).add_recipient(pub_c)
+        with self.assertRaises(NeedsAttention) as e:
+            b.sync()
+        self.assertIn(pub_a, str(e.exception))
+        self.assertNotIn(pub_c, str(e.exception))
+        self.crypt(b).add_recipient(pub_a)
+        b.sync()  # encrypts to a's, b's and c's keys now
+        os.environ["PUNK_AGE_KEY"] = str(self.key_a)
+        with self.assertRaises(NeedsAttention) as e:  # a would drop c, which b added
+            a.sync()
+        self.assertIn(pub_c, str(e.exception))
+        self.assertEqual((pa / "AGENTS.md").read_text(), "from b\n")  # restored all the same
+        self.crypt(a).add_recipient(pub_c)
+        a.sync()
+        self.assertEqual(sid, b.satellite_for(pb))
+
+    def test_a_bundle_without_a_key_list_falls_back_to_the_count(self):
+        """Bundles pushed before the key list have only their stanza count to go by."""
+        from punk_records.crypt import PushWithheld
+        a, _ = self.machine("a")
+        c = self.crypt(a)
+        c.public_key()
+        c.readers, c.remote_keys = 2, None
+        with self.assertRaises(PushWithheld) as e:
+            c._check_readers()
+        self.assertIn("2 keys", str(e.exception))
+        c.readers = 1
+        c._check_readers()  # one key, this machine's: fine
+
+    def test_readers_counts_only_x25519_stanzas(self):
+        from punk_records.crypt import _readers
+        head = b"age-encryption.org/v1\n"
+        two = head + b"-> X25519 aaa\nbody\n-> X25519 bbb\nbody\n-> 7Z-grease x\nbody\n--- mac\n\x00-> X25519 ccc"
+        self.assertEqual(_readers(two), 2)  # grease is not a reader; nothing after the header counts
+        self.assertEqual(_readers(b"not an age file -> X25519 aaa\n"), 0)
 
     def test_tampered_remote_leaves_the_store_alone(self):
         a, pa = self.machine("a")
@@ -2250,7 +2559,7 @@ class TestEncryption(Base):
         from punk_records import hooks
         code, _, err = hooks.run(a, "session-end", json.dumps({"cwd": str(pa)}))
         self.assertEqual(code, 0, err)
-        self.assertEqual(self.remote_files(), ["punk-records.bundle.age"])
+        self.assertEqual(self.remote_files(), ["punk-records.bundle.age", "punk-records.recipients"])
 
     def test_missing_age_needs_a_person(self):
         """#49, #50: without age on PATH, start restores from the local store and end saves locally;

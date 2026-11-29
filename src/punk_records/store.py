@@ -33,7 +33,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse
 
 from . import secrets
-from .discover import AUTO_MEMORY, auto_memory_dir, followed_target, is_memory_path, local_path, scan
+from .discover import AUTO_MEMORY, auto_memory_dir, followed_target, is_memory_path, local_path, never_memory, scan
 
 GLOBAL_ID = "global"
 
@@ -297,6 +297,26 @@ def _local_link(root: Path, rel: str) -> str | None:
         return OUTSIDE
 
 
+def _remove_clone(root: Path, created: bool) -> None:
+    """Undo a refused clone. git clones only into a missing or empty folder, so everything in an
+    existing one came from the clone; links are removed, never followed."""
+    if created:
+        shutil.rmtree(root, ignore_errors=True)
+        return
+    for child in root.iterdir():
+        if child.is_symlink() or not child.is_dir():
+            child.unlink()
+        else:
+            shutil.rmtree(child, ignore_errors=True)
+
+
+def _planted_message(what: str, planted: list[str]) -> str:
+    shown = ", ".join(planted[:5]) + (f" and {len(planted) - 5} more" if len(planted) > 5 else "")
+    return (f"{what}: it has a symlink, which punk never commits ({shown}) and which could make punk read "
+            f"or write outside the store. Nothing was changed here; remove the link where it was pushed "
+            f"from (`punk git rm <path>`, which removes only the link), then sync.")
+
+
 def _set_link(links: dict, rel: str, target: str | None) -> None:
     if target is None:
         links.pop(rel, None)
@@ -368,9 +388,45 @@ class Store:
     def exists(self) -> bool:
         return (self.root / ".git").is_dir()
 
-    def require(self) -> None:
+    def require(self, *, allow_links: bool = False) -> None:
         if not self.exists():
             raise PunkError(f"no store at {self.root} - run `punk init` first")
+        if not allow_links:
+            self._refuse_planted_links()
+
+    def _tree_links(self, rev: str) -> list[str]:
+        """Every symlink in a commit's tree. punk never commits one anywhere in the store (symlinked
+        memories are recorded in satellites/*.json), so each was planted. Checked over the whole tree,
+        whatever the case: on macOS and Windows, Records/ is records/."""
+        out = self.git("ls-tree", "-r", "-z", "--full-tree", rev).stdout  # a failure must not pass
+        return sorted(entry.split("\t", 1)[1] for entry in out.split("\0")
+                      if entry.startswith("120000 ") and "\t" in entry)
+
+    def planted_links(self) -> list[str]:
+        """Symlinks under records/ or satellites/, as store-relative paths. punk never writes one
+        there (symlinked memories live in satellites/*.json), but git keeps links, so a remote can
+        commit one that points anywhere, and reading or writing through it would leave the store."""
+        found = []
+        for top in (self.records, self.root / "satellites"):
+            if top.is_symlink():
+                found.append(top.relative_to(self.root).as_posix())
+                continue
+            for dirpath, dirnames, filenames in os.walk(top):  # never follows links
+                for name in dirnames + filenames:
+                    path = Path(dirpath) / name
+                    if path.is_symlink():
+                        found.append(path.relative_to(self.root).as_posix())
+        return sorted(found)
+
+    def _refuse_planted_links(self) -> None:
+        links = self.planted_links()
+        if links:
+            shown = ", ".join(links[:5]) + (f" and {len(links) - 5} more" if len(links) > 5 else "")
+            raise NeedsAttention(
+                f"the store has a symlink where punk never writes one ({shown}); a remote can plant it to "
+                f"make punk read or write outside the store, so nothing was read or written. Remove it "
+                f"with `punk git rm <path>` (removes the link only, not what it points to), then "
+                f"`punk git commit -m \"remove planted link\"` and sync again.")
 
     def git(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
         r = _git_run(["-C", str(self.root), *args])
@@ -437,6 +493,15 @@ class Store:
                     self.git("checkout", "-q", "-B", "main", "--track", "origin/main")
                 else:
                     self.git("symbolic-ref", "HEAD", "refs/heads/main")  # empty remote
+            if self.git("rev-parse", "-q", "--verify", "HEAD^{commit}", check=False).returncode == 0:
+                try:  # an empty remote has no commit, so nothing that could hold a link
+                    planted = self._tree_links("HEAD")
+                except PunkError:
+                    _remove_clone(self.root, created)
+                    raise
+                if planted:
+                    _remove_clone(self.root, created)
+                    raise NeedsAttention(_planted_message(f"the clone of {remote}", planted))
         else:
             self.root.mkdir(parents=True, exist_ok=True)
             self.git("init", "-q")
@@ -471,6 +536,10 @@ class Store:
 
     # ------------------------------------------------------------- satellites
     def satellites(self) -> dict[str, dict]:
+        self._refuse_planted_links()
+        return self._satellites()
+
+    def _satellites(self) -> dict[str, dict]:  # unchecked: for callers that already checked
         base = self.root / "satellites"
         out = {}
         for f in sorted(base.rglob("*.json")) if base.is_dir() else []:
@@ -504,8 +573,9 @@ class Store:
 
     @locked
     def untrack(self, sid: str, purge: bool = False) -> None:
+        self.require()  # purge deletes under records/ and satellites/: never through a planted link
         state = self.load_state()
-        if sid not in state["paths"] and sid not in self.satellites():
+        if sid not in state["paths"] and sid not in self._satellites():
             raise PunkError(f"unknown satellite: {sid}")
         state["paths"].pop(sid, None)
         state["synced"].pop(sid, None)
@@ -530,7 +600,7 @@ class Store:
         if best:
             return best
         sid = derive_id(path)
-        return sid if sid in self.satellites() else None
+        return sid if sid in self._satellites() else None
 
     def _local_ids(self, state: dict, ids: list[str] | None) -> list[str]:
         known = state["paths"]
@@ -550,7 +620,7 @@ class Store:
         """
         if self._kind(sid) == "global":
             return ""
-        remote = self.satellites().get(sid, {}).get("remote")
+        remote = self._satellites().get(sid, {}).get("remote")
         want = normalize_remote(remote) if isinstance(remote, str) else None
         if not want:
             return ""
@@ -561,13 +631,17 @@ class Store:
         return f"{root} is no longer a clone of {remote}; moved? `punk track <new path>`"
 
     def _kind(self, sid: str) -> str:
-        return "global" if sid == GLOBAL_ID else self.satellites().get(sid, {}).get("kind", "project")
+        return "global" if sid == GLOBAL_ID else self._satellites().get(sid, {}).get("kind", "project")
 
     def _meta_path(self, sid: str) -> Path:
         return self.root / "satellites" / f"{validate_id(sid)}.json"
 
     def links(self, sid: str) -> dict[str, str]:
         """Symlinked memories recorded for a satellite: {link relpath: target relpath}."""
+        self._refuse_planted_links()
+        return self._links(sid)
+
+    def _links(self, sid: str) -> dict[str, str]:  # unchecked: for callers that already checked
         try:
             links = _read_json(self._meta_path(sid)).get("links", {})
         except (FileNotFoundError, ValueError, AttributeError):
@@ -578,7 +652,7 @@ class Store:
 
     def _follow_links(self, sid: str, rel: str) -> str:
         """The memory file a recorded symlink chain ends at (`rel` itself if it is no link)."""
-        links, seen = self.links(sid), set()
+        links, seen = self._links(sid), set()
         while rel in links:
             if rel in seen:
                 raise PunkError(f"symlink loop at {sid}/{rel}")
@@ -618,11 +692,11 @@ class Store:
                 actions.append(Action("missing", sid, note=moved))
                 continue
             kind = self._kind(sid)
+            dest = self.records / sid
             scanned = scan(root, kind, cfg)
             found, local_links = scanned.files, scanned.links
             actions.extend(Action("skipped", sid, rel, why) for rel, why in scanned.warnings)
             synced = state["synced"].setdefault(sid, {})
-            dest = self.records / sid
             for rel in found:
                 data = local_path(root, rel).read_bytes()
                 loc = sha(data)
@@ -668,6 +742,16 @@ class Store:
                         del synced[rel]
                 else:
                     actions.append(Action("conflict", sid, rel, "deleted here but changed in the store"))
+            # Files another machine saved that are never memories (trash, backups, the store's
+            # excludes): an older punk may have saved them, and nobody else would ever remove them.
+            for target in sorted(dest.rglob("*")) if dest.is_dir() else ():
+                rel = target.relative_to(dest).as_posix()
+                if target.is_file() and rel not in found_set and never_memory(rel, cfg):
+                    actions.append(Action("delete", sid, rel, "never a memory"))
+                    if not dry_run:
+                        target.unlink()
+                        _prune_empty_dirs(target.parent, self.records)
+                        synced.pop(rel, None)
             actions.extend(self._save_links(sid, local_links, state, force=force, dry_run=dry_run))
         if not dry_run:
             self.save_state(state)
@@ -680,7 +764,7 @@ class Store:
         """Three-way merge of this machine's symlinked memories into satellites/<sid>.json."""
         actions = []
         base = state["links"].setdefault(sid, {})
-        stored = self.links(sid)
+        stored = self._links(sid)
         new = dict(stored)
         for rel in sorted(set(local) | set(stored) | set(base)):
             loc, rec, old = local.get(rel), stored.get(rel), base.get(rel)
@@ -711,7 +795,7 @@ class Store:
         actions = []
         base = state["links"].setdefault(sid, {})
         synced = state["synced"].setdefault(sid, {})
-        stored = self.links(sid)
+        stored = self._links(sid)
         for rel in sorted(set(stored) | set(base)):
             rec, old = stored.get(rel), base.get(rel)
             if rec is not None and not (is_memory_path(rel, kind, cfg) and is_memory_path(rec, kind, cfg)):
@@ -793,7 +877,7 @@ class Store:
             recfiles = _files_under(self.records / sid)
             actions.extend(self._restore_links(sid, root, kind, cfg, state, recfiles,
                                                force=force, prune=prune, dry_run=dry_run))
-            stored_links = self.links(sid)
+            stored_links = self._links(sid)
             for rel in recfiles:
                 if not is_memory_path(rel, kind, cfg):
                     actions.append(Action("blocked", sid, rel, "not a memory path; refusing to write it"))
@@ -874,6 +958,9 @@ class Store:
             raise PunkError(f"could not fetch {what}: {_first_line_of(r.stderr or r.stdout)}\n"
                             f"{(r.stderr or r.stdout).strip()}")
         theirs = self.git("rev-parse", "FETCH_HEAD").stdout.strip()
+        planted = self._tree_links(theirs)
+        if planted:
+            raise NeedsAttention(_planted_message(f"could not merge {what}", planted))
         if self.git("merge-base", "HEAD", theirs, check=False).returncode == 1:
             self._join(theirs, what, url)
             return
@@ -932,7 +1019,7 @@ class Store:
                         or sha((self.records / sid / rel).read_bytes()) != st.get("record")]:
                 del files[rel]
         for sid, base in state["links"].items():
-            stored = self.links(sid)
+            stored = self._links(sid)
             for rel in [rel for rel, target in base.items() if stored.get(rel) != target]:
                 del base[rel]
         self.save_state(state)
@@ -962,12 +1049,21 @@ class Store:
     @locked
     def sync(self, ids: list[str] | None = None, **save_kw) -> list[Action]:
         """save -> pull -> push -> restore. Works offline: it just saves and restores."""
+        from .crypt import PushWithheld
         actions = self.save(ids, **save_kw)
-        self.exchange()
+        held = None
+        try:
+            self.exchange()
+        except PushWithheld as e:  # pulled and merged; only the push waits, so restore all the same
+            held = e
         from .team import Team
         for name, error in Team(self).update():  # read-only subscriptions; never block your own sync
             actions.append(Action("skipped", f"@{name}", note=f"could not update: {error}"))
-        return actions + self.restore(ids)
+        actions += self.restore(ids)
+        if held:
+            held.actions = actions
+            raise held
+        return actions
 
     def export_bundle(self, path: Path) -> Path:
         """Write the whole store into one file for sneakernet / air-gapped transfer."""
@@ -1009,7 +1105,7 @@ class Store:
             scanned = scan(root, kind, cfg)
             local = set(scanned.files)
             stored = {r for r in _files_under(self.records / sid) if is_memory_path(r, kind, cfg)}
-            links = self.links(sid)
+            links = self._links(sid)
             for r in sorted(local | stored | set(scanned.links) | set(links)):
                 if rel is not None and r != rel:
                     continue
@@ -1036,10 +1132,15 @@ class Store:
 
     # ------------------------------------------------------------ consumption
     def memories(self, sid: str | None = None) -> list[tuple[str, str]]:
-        sats = [sid] if sid else sorted(self.satellites())
+        self._refuse_planted_links()
+        sats = [sid] if sid else sorted(self._satellites())
         return [(s, rel) for s in sats for rel in _files_under(self.records / validate_id(s))]
 
     def read(self, sid: str, rel: str) -> str:
+        self._refuse_planted_links()
+        return self._read(sid, rel)
+
+    def _read(self, sid: str, rel: str) -> str:  # unchecked: for callers that already checked
         validate_id(sid)
         base = self.records / sid
         target = _safe_target(base, self._follow_links(sid, rel))
@@ -1049,9 +1150,10 @@ class Store:
 
     def search(self, query: str, regex: bool = False, sid: str | None = None):
         """Matching lines in your memories, then in subscribed team stores (labelled `@name/<sid>`)."""
+        self._refuse_planted_links()
         rx = re.compile(query if regex else re.escape(query), re.IGNORECASE)
         for s, rel in self.memories(sid):
-            for n, line in enumerate(self.read(s, rel).splitlines(), 1):
+            for n, line in enumerate(self._read(s, rel).splitlines(), 1):
                 if rx.search(line):
                     yield s, rel, n, line
         from .team import Team
@@ -1073,13 +1175,14 @@ class Store:
         Order: subscribed team rules, your global memories, team notes for this project, your project
         memories. Your own notes come after the team's, so they read as the final word.
         """
+        self._refuse_planted_links()
         from .team import Team, project_id
         team, parts = Team(self), []
 
         def mine(sid: str) -> None:
-            if sid in self.satellites():
+            if sid in self._satellites():
                 for _, rel in self.memories(sid):
-                    parts.append(f"<!-- punk-records: {sid}/{rel} -->\n{self.read(sid, rel).rstrip()}\n")
+                    parts.append(f"<!-- punk-records: {sid}/{rel} -->\n{self._read(sid, rel).rstrip()}\n")
 
         def theirs(sid: str) -> None:
             for label, where, text in team.sections([sid]):
@@ -1101,7 +1204,7 @@ class Store:
         """
         self.require()
         validate_id(sid)
-        if sid not in self.satellites():
+        if sid not in self._satellites():
             raise PunkError(f"unknown satellite: {sid}")
         kind, cfg = self._kind(sid), self.config()
         if not is_memory_path(rel, kind, cfg):
@@ -1123,6 +1226,7 @@ class Store:
         it); required when the file exists. Refuses if this machine's copy has unsaved edits, so they
         are never overwritten. Keeps a CRLF file CRLF. Returns (path written, new sha256).
         """
+        self._refuse_planted_links()
         rel, target, local_root = self._write_target(sid, rel)
         if secrets.scan(content):
             raise PunkError("refusing to store text that looks like a secret")
@@ -1156,6 +1260,7 @@ class Store:
         local link on this machine, if it stays inside the project, then links recorded in the
         store. Returns the path that was written.
         """
+        self._refuse_planted_links()
         rel, target, local_root = self._write_target(sid, rel)
         if secrets.scan(text):
             raise PunkError("refusing to store text that looks like a secret")

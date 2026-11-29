@@ -51,6 +51,9 @@ offline network.
 | | Claude Code auto memory, `~/.claude/projects/<project>/memory/*.md` (stored as `@claude-memory/...`; restored into the matching folder for the project's path on each machine, and shared by its worktrees) |
 | Global (`$HOME`) | `~/.claude/CLAUDE.md`, `~/.claude/napkin.md`, `~/.claude/{commands,agents,skills}/*`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`, `~/.config/goose/.goosehints`, and the same for agents run inside Xcode under `~/Library/Developer/Xcode/CodingAssistant/` (`ClaudeAgentConfig/`, `codex/`, `gemini/`, also `gemini/.gemini/GEMINI.md`) |
 
+Never captured, whatever the patterns: anything in a `.trash` folder (Claude Code keeps deleted skills in
+`.claude/skills/.trash`) and the `.punk-bak` copies `restore --force` leaves behind.
+
 Run `punk scan` to see what would be captured. To add your own patterns, put globs in `punk.json`
 inside the store (`{"include": ["docs/ai/*.md"], "exclude": []}`).
 To leave Claude Code auto memory out, use `{"exclude": ["@claude-memory/*"]}`. `CLAUDE_CONFIG_DIR`
@@ -106,13 +109,17 @@ punk encrypt init git@github.com:you/my-punk-records.git   # makes ~/.config/pun
 punk sync
 ```
 
-Your store stays plain text on each machine; the remote only ever holds one file,
-`punk-records.bundle.age`, replaced on every push. On another machine, copy `~/.config/punk/age.key`
+Your store stays plain text on each machine; the remote only ever holds `punk-records.bundle.age`,
+replaced on every push, and `punk-records.recipients`, the public keys it is encrypted to. On another machine, copy `~/.config/punk/age.key`
 (keep it private and backed up; without it the remote cannot be read) and run
 `punk init --encrypted <url>`. A machine can also keep its own key: run
 `punk encrypt add-recipient <its age1... public key>` on a machine that can already read the remote,
-then sync there. `punk encrypt status` shows the key and recipients. If an encrypted store also has a
-plain git remote, `punk sync` refuses to run rather than push anything unencrypted.
+then sync there, and on the new machine add the keys of the machines already reading it (`punk encrypt
+add-recipient` there too). Until a machine encrypts to every key the remote it pulled is encrypted to, it
+pulls and restores but does not push (exit 2), so it never locks the others out; it names the missing
+keys, and you add only the ones you can match on your own machines. `punk encrypt status` shows
+the key and recipients. If an encrypted store also has a plain git remote, `punk sync` refuses to run
+rather than push anything unencrypted.
 
 ### Team brain (read-only)
 

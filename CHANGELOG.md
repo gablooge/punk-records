@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- Encrypted remotes: a machine that joined with its own key encrypted its first push to that key
+  only, so every other machine lost access to the remote. Each push now also writes
+  `punk-records.recipients`, the public keys the bundle is encrypted to, and a machine that would drop
+  one of them holds its push back (exit 2, naming the keys) and still pulls and restores. Bundles
+  pushed before the list are checked by their number of keys. punk never encrypts to a key it read
+  from the remote
+- Never synced as memories: anything in a `.trash` folder (Claude Code's deleted skills, about 1,850
+  files on two real machines) and the `.punk-bak` copies `restore --force` leaves, which `skills/*`
+  used to pick up. Such files already in a store, and files the store's `exclude` now matches, are
+  removed from it by the next save on any machine tracking that satellite (local files untouched). In a
+  shared or team store, an `exclude` one person adds removes everyone's store copies of what it matches
+- A pull (also an encrypted one, a join, or `punk import`) or a `punk init <url>` clone that would bring a
+  symlink anywhere into the store is refused before anything is merged (a refused clone is removed),
+  and the store is left as it was. A symlink
+  already there stops every command that reads or writes memories (all but `punk git`), naming it
+  and how to remove it. punk never commits one there, but git
+  keeps links, so a remote could plant one pointing anywhere: save wrote through it (and could
+  overwrite a file such as `~/.bashrc` through `satellites/<id>.json`), restore and `read`/`context`
+  copied files from it, and the new clean-up would have deleted through it
 - Xcode: memories, commands, agents and skills of the agents run inside Xcode (Claude Agent,
   Codex, Gemini, under `~/Library/Developer/Xcode/CodingAssistant/`) are part of the global
   satellite (Gemini's also as `gemini/.gemini/GEMINI.md`); Xcode's MCP list and the agents'

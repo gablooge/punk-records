@@ -171,7 +171,7 @@ def session(store: Store, action: str, cwd: Path, label: str = "") -> Outcome:
                 store.exchange(push=False)
             except NeedsAttention as e:
                 out.attention = True
-                out.notes.append(f"punk: {e}\nRestored from the local store.")
+                out.notes.append(f"punk: {e}\nUsing the local store.")
             except PunkError as e:
                 out.notes.append(f"punk: could not reach the remote ({_first_line(e)}); using the local store")
             actions = store.restore(ids)
@@ -194,6 +194,9 @@ def session(store: Store, action: str, cwd: Path, label: str = "") -> Outcome:
         if bad:
             out.attention = True
             out.notes.append("Run `punk status`, and `punk diff <satellite> <path>` for conflicts.")
+    except NeedsAttention as e:  # e.g. a symlink planted in the store: a person must act
+        out.attention = True
+        out.notes.append(f"punk: {e}")
     except Exception as e:  # noqa: BLE001 - report anything, never crash the agent's session
         out.failed = True
         out.notes.append(f"punk: {label or 'session ' + action} failed: {_first_line(e)}")

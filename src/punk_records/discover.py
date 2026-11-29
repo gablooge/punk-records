@@ -76,6 +76,11 @@ PRUNE = {
 # Path segments that may never be written to, whatever the config says.
 FORBIDDEN_SEGMENTS = {".git", ".hg", ".svn", ".."}
 
+# Never memories, whatever the patterns say: the copy `restore --force` keeps of a file it replaced,
+# and anything in a `.trash` folder (Claude Code keeps deleted skills in .claude/skills/.trash).
+BACKUP_SUFFIX = ".punk-bak"
+TRASH = ".trash"
+
 MAX_BYTES = 1_000_000
 
 # Claude Code's auto memory for a project lives outside it, in
@@ -127,13 +132,23 @@ def _globs(kind: str, config: dict) -> list[str]:
     return base + list(config.get("include", []))
 
 
+def never_memory(rel: str, config: dict | None = None) -> bool:
+    """Excluded whatever the patterns: a backup, anything in a trash folder, or the store's own
+    `exclude`. Unlike "not matched by a pattern", these are safe reasons to drop a file from the store,
+    since a newer punk with more patterns still agrees."""
+    p = PurePosixPath(rel)
+    if p.name.endswith(BACKUP_SUFFIX) or TRASH in p.parts[:-1]:
+        return True
+    return any(fnmatch.fnmatch(rel, pat) for pat in (config or {}).get("exclude", []))
+
+
 def is_memory_path(rel: str, kind: str, config: dict | None = None) -> bool:
     """True if a relative POSIX path is a memory file for this satellite kind."""
     config = config or {}
     p = PurePosixPath(rel)
     if p.is_absolute() or not p.parts or any(s in FORBIDDEN_SEGMENTS for s in p.parts):
         return False
-    if any(fnmatch.fnmatch(rel, pat) for pat in config.get("exclude", [])):
+    if never_memory(rel, config):
         return False
     if kind != "global" and p.parts[0] == AUTO_MEMORY:
         return len(p.parts) > 1 and p.suffix == ".md"
