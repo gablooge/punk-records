@@ -297,6 +297,13 @@ def _local_link(root: Path, rel: str) -> str | None:
         return OUTSIDE
 
 
+def _planted_message(what: str, planted: list[str]) -> str:
+    shown = ", ".join(planted[:5]) + (f" and {len(planted) - 5} more" if len(planted) > 5 else "")
+    return (f"{what}: it has a symlink, which punk never commits ({shown}) and which could make punk read "
+            f"or write outside the store. Nothing was changed here; remove the link where it was pushed "
+            f"from (`punk git rm <path>`, which removes only the link), then sync.")
+
+
 def _set_link(links: dict, rel: str, target: str | None) -> None:
     if target is None:
         links.pop(rel, None)
@@ -373,6 +380,14 @@ class Store:
             raise PunkError(f"no store at {self.root} - run `punk init` first")
         if not allow_links:
             self._refuse_planted_links()
+
+    def _tree_links(self, rev: str) -> list[str]:
+        """Every symlink in a commit's tree. punk never commits one anywhere in the store (symlinked
+        memories are recorded in satellites/*.json), so each was planted. Checked over the whole tree,
+        whatever the case: on macOS and Windows, Records/ is records/."""
+        out = self.git("ls-tree", "-r", "-z", "--full-tree", rev, check=False).stdout
+        return sorted(entry.split("\t", 1)[1] for entry in out.split("\0")
+                      if entry.startswith("120000 ") and "\t" in entry)
 
     def planted_links(self) -> list[str]:
         """Symlinks under records/ or satellites/, as store-relative paths. punk never writes one
@@ -465,6 +480,11 @@ class Store:
                     self.git("checkout", "-q", "-B", "main", "--track", "origin/main")
                 else:
                     self.git("symbolic-ref", "HEAD", "refs/heads/main")  # empty remote
+            planted = self._tree_links("HEAD")
+            if planted:
+                if created:
+                    shutil.rmtree(self.root, ignore_errors=True)
+                raise NeedsAttention(_planted_message(f"the clone of {remote}", planted))
         else:
             self.root.mkdir(parents=True, exist_ok=True)
             self.git("init", "-q")
@@ -536,6 +556,7 @@ class Store:
 
     @locked
     def untrack(self, sid: str, purge: bool = False) -> None:
+        self.require()  # purge deletes under records/ and satellites/: never through a planted link
         state = self.load_state()
         if sid not in state["paths"] and sid not in self._satellites():
             raise PunkError(f"unknown satellite: {sid}")
@@ -920,15 +941,9 @@ class Store:
             raise PunkError(f"could not fetch {what}: {_first_line_of(r.stderr or r.stdout)}\n"
                             f"{(r.stderr or r.stdout).strip()}")
         theirs = self.git("rev-parse", "FETCH_HEAD").stdout.strip()
-        planted = [ln.split("\t", 1)[1] for ln in
-                   self.git("ls-tree", "-r", theirs, "--", "records", "satellites").stdout.splitlines()
-                   if ln.startswith("120000 ")]
+        planted = self._tree_links(theirs)
         if planted:
-            shown = ", ".join(planted[:5]) + (f" and {len(planted) - 5} more" if len(planted) > 5 else "")
-            raise NeedsAttention(
-                f"could not merge {what}: it has a symlink where punk never writes one ({shown}), which "
-                f"could make punk read or write outside the store. The store was left as it was; remove "
-                f"the link on the machine that pushed it (`punk git rm <path>`), then sync.")
+            raise NeedsAttention(_planted_message(f"could not merge {what}", planted))
         if self.git("merge-base", "HEAD", theirs, check=False).returncode == 1:
             self._join(theirs, what, url)
             return

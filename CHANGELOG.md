@@ -13,8 +13,9 @@
   used to pick up. Such files already in a store, and files the store's `exclude` now matches, are
   removed from it by the next save on any machine tracking that satellite (local files untouched). In a
   shared or team store, an `exclude` one person adds removes everyone's store copies of what it matches
-- A pull (also an encrypted one, a join, or `punk import`) that would bring a symlink under `records/` or
-  `satellites/` is refused before anything is merged, and the store is left as it was. A symlink
+- A pull (also an encrypted one, a join, or `punk import`) or a `punk init <url>` clone that would bring a
+  symlink anywhere into the store is refused before anything is merged (a refused clone is removed),
+  and the store is left as it was. A symlink
   already there stops every command that reads or writes memories (all but `punk git`), naming it
   and how to remove it. punk never commits one there, but git
   keeps links, so a remote could plant one pointing anywhere: save wrote through it (and could

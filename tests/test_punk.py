@@ -422,7 +422,7 @@ class TestSync(Base):
                 calls = (lambda s=s: s.save(force=True), lambda s=s: s.restore(force=True), lambda s=s: s.sync(),
                          lambda s=s, sid=sid: s.read(sid, "AGENTS.md"), lambda s=s, p=p: s.context(p),
                          lambda s=s, sid=sid: s.write(sid, "AGENTS.md", "x\n"), lambda s=s, sid=sid: s.links(sid),
-                         lambda s=s: s.satellites())
+                         lambda s=s: s.satellites(), lambda s=s, sid=sid: s.untrack(sid, purge=True))
                 for call in calls:
                     with self.assertRaises(NeedsAttention) as e:
                         call()
@@ -492,6 +492,25 @@ class TestSync(Base):
             self.assertEqual(store.planted_links(), [])
         a.git("rm", "-q", f"records/{sid}/notes")
         a.git("commit", "-qm", "link removed")
+        a.git("push", "-q", "origin", "HEAD")
+        # a link anywhere in the tree, whatever its case (Records/ is records/ on macOS and Windows),
+        # and in a fresh clone too
+        blob = subprocess.run(["git", "-C", str(a.root), "hash-object", "-w", "--stdin"], input="/etc",
+                              capture_output=True, text=True, check=True).stdout.strip()
+        a.git("update-index", "--add", "--cacheinfo", f"120000,{blob},Records/{sid}/evil.md")
+        a.git("commit", "-qm", "a link in another case")
+        a.git("push", "-q", "origin", "HEAD")
+        head = b.git("rev-parse", "HEAD").stdout
+        with self.assertRaises(NeedsAttention) as e:
+            b.sync()
+        self.assertIn(f"Records/{sid}/evil.md", str(e.exception))
+        self.assertEqual(b.git("rev-parse", "HEAD").stdout, head)
+        d = Store(self.tmp / "d-store")
+        with self.assertRaises(NeedsAttention):
+            d.init(str(remote), machine="d", track_global=False)
+        self.assertFalse(d.root.exists())  # the refused clone is not left behind
+        a.git("rm", "-q", "--cached", f"Records/{sid}/evil.md")
+        a.git("commit", "-qm", "removed")
         a.git("push", "-q", "origin", "HEAD")
         acts = c.sync()  # now the join goes ahead, and a's version of CLAUDE.md is a conflict here
         self.assertIn(("conflict", "CLAUDE.md"), [(x.kind, x.rel) for x in acts])

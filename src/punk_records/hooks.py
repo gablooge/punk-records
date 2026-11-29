@@ -171,7 +171,7 @@ def session(store: Store, action: str, cwd: Path, label: str = "") -> Outcome:
                 store.exchange(push=False)
             except NeedsAttention as e:
                 out.attention = True
-                out.notes.append(f"punk: {e}\nRestored from the local store.")
+                out.notes.append(f"punk: {e}\nUsing the local store.")
             except PunkError as e:
                 out.notes.append(f"punk: could not reach the remote ({_first_line(e)}); using the local store")
             actions = store.restore(ids)
