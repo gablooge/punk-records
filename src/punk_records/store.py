@@ -493,10 +493,15 @@ class Store:
                     self.git("checkout", "-q", "-B", "main", "--track", "origin/main")
                 else:
                     self.git("symbolic-ref", "HEAD", "refs/heads/main")  # empty remote
-            planted = self._tree_links("HEAD")
-            if planted:
-                _remove_clone(self.root, created)
-                raise NeedsAttention(_planted_message(f"the clone of {remote}", planted))
+            if self.git("rev-parse", "-q", "--verify", "HEAD^{commit}", check=False).returncode == 0:
+                try:  # an empty remote has no commit, so nothing that could hold a link
+                    planted = self._tree_links("HEAD")
+                except PunkError:
+                    _remove_clone(self.root, created)
+                    raise
+                if planted:
+                    _remove_clone(self.root, created)
+                    raise NeedsAttention(_planted_message(f"the clone of {remote}", planted))
         else:
             self.root.mkdir(parents=True, exist_ok=True)
             self.git("init", "-q")

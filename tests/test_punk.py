@@ -535,6 +535,18 @@ class TestSync(Base):
         self.assertTrue(out.attention)
         self.assertFalse(out.failed)
 
+    def test_init_clones_an_empty_remote(self):
+        """A new empty remote, or a bare repo made on git's default `master`, has no commit to check
+        for planted links; init must still work there (regressed once in review of #59)."""
+        for name, branch in (("empty", None), ("bare-master", "master")):
+            remote = self.tmp / f"{name}.git"
+            args = ["init", "-q", "--bare", str(remote)] + (["-b", branch] if branch else [])
+            git(*args, cwd=self.tmp)
+            s = Store(self.tmp / f"{name}-store")
+            s.init(str(remote), machine=name, track_global=False)
+            self.assertTrue(s.exists())
+            self.assertEqual(s.planted_links(), [])
+
     def test_xcode_agent_memories(self):
         """Agents run inside Xcode keep their own config under ~/Library/Developer/Xcode/CodingAssistant
         (Claude Agent, Codex, Gemini); their memories, commands, agents and skills are global memories.
