@@ -166,6 +166,7 @@ class TestSecrets(unittest.TestCase):
             "db_password: postgres://user:password@localhost:5432/db?sslmode=disable",
             "DB_PASSWORD=postgres://app:${DB_PASS}@db:5432/app",
             "DB_PASSWORD=postgres://u:%(pw)s@h/db",
+            "DB_PASSWORD=postgres://u:%DB_PASS2%@h/db",  # only the template check refuses this one
             "secret_link: https://x.io/a:S3cretPw9@c",
             "secretKeyRef: abc-key-2",
             "secret_ref: vault/kv/app2",
