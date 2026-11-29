@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fnmatch
 import functools
 import os
@@ -200,6 +201,10 @@ class Scan(NamedTuple):
     links: dict  # {link relpath: target relpath}: symlinks between memory files, kept as links
     warnings: list  # [(relpath, reason)]: symlinked memories that are neither recorded nor followed
     followed: dict  # {link relpath: target relpath}: global dotfile links stored by content
+    # Global only: symlinked folders that lead where another synced path already goes (#63). Nothing
+    # under them is saved, restored or deleted on this machine; a machine with a real folder there
+    # syncs it as usual.
+    duplicate_links: frozenset = frozenset()
 
 
 def _followable(target: Path, trel: str, name: str) -> str:
@@ -305,18 +310,94 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
                 elif full.is_file() and _is_text(full):
                     found.add(rel)
     else:
-        roots = set()
+        roots, literals = set(), []
         for pat in _globs(kind, config):
             prefix = _static_prefix(pat)
             target = root / prefix if prefix else root
             if prefix == pat:
-                if os.path.lexists(target):
-                    consider(target)
-            elif target.is_dir() and target != root:
+                literals.append(target)
+            elif target != root:
                 roots.add(target)
+        # Decided from the folders, before any file is read, so a first restore into an empty
+        # ~/.claude already knows Xcode's folder linked to it is a duplicate (#63). Folders not
+        # there yet count too: a link to one would otherwise be written through on a first restore.
+        folders = roots | {t.parent for t in literals if t.parent != root}
+        duplicates: set[str] = set()
+        seen: set[tuple] = set()
+        for d in sorted(folders, key=lambda d: (_link_count(root, d), d)):  # a real path wins over a link
+            key = _identity(d)
+            link = _last_link(root, d)
+            if key in seen and link:
+                duplicates.add(link)
+            seen.add(key)
+        for t in literals:
+            if os.path.lexists(t) and not under(t.relative_to(root).as_posix(), duplicates):
+                consider(t)
         for r in sorted(roots):
-            walk(r)
+            if r.is_dir() and not under(r.relative_to(root).as_posix(), duplicates):
+                walk(r)
+        for link in duplicates:
+            warnings.add((link, _duplicate_note(root, link)))
+        return Scan(sorted(found), dict(sorted(links.items())), sorted(warnings), dict(sorted(followed.items())),
+                    frozenset(duplicates))
     return Scan(sorted(found), dict(sorted(links.items())), sorted(warnings), dict(sorted(followed.items())))
+
+
+def _last_link(root: Path, path: Path) -> str | None:
+    """The last symlink on the way to `path` (itself included), relative to `root`; None if none.
+    That is the link that makes `path` another spelling of a folder, not a link further up that
+    holds other memories too."""
+    last, here = None, root
+    for part in path.relative_to(root).parts:
+        here = here / part
+        if here.is_symlink():
+            last = here
+    return last.relative_to(root).as_posix() if last else None
+
+
+def _identity(path: Path) -> tuple:
+    """The same folder however it is spelled or linked to (case-insensitive file systems too).
+    A folder not there yet is known by its nearest existing folder, links followed, and the rest of
+    its path (case folded: at worst a link to a folder not there yet is skipped until it exists).
+    A symlink loop is never the same as anything."""
+    try:
+        st = path.stat()
+        return ("id", st.st_dev, st.st_ino)
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            return ("loop", str(path))
+    here, rest = Path(os.path.realpath(path)), []
+    while True:
+        try:
+            st = here.stat()
+            return ("missing", st.st_dev, st.st_ino, tuple(reversed(rest)))
+        except OSError:
+            if here.parent == here:
+                return ("path", str(path))
+            rest.append(here.name.casefold())
+            here = here.parent
+
+
+def _link_count(root: Path, path: Path) -> int:
+    count, here = 0, root
+    for part in path.relative_to(root).parts:
+        here = here / part
+        count += here.is_symlink()
+    return count
+
+
+def _duplicate_note(root: Path, link: str) -> str:
+    target = Path(os.path.realpath(root / link))  # Path.resolve raises on a loop before 3.10
+    try:
+        shown = target.relative_to(os.path.realpath(root)).as_posix()
+    except ValueError:
+        shown = str(target)
+    return f"a link to {shown}, which is synced there; not synced twice"
+
+
+def under(rel: str, folders) -> bool:
+    """True if `rel` is one of `folders` or inside one of them."""
+    return any(rel == d or rel.startswith(d + "/") for d in folders)
 
 
 def count_files(root: Path, limit: int) -> int:
