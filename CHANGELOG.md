@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A relative `--home` or `PUNK_HOME` works with an encrypted remote: the store path was applied twice
+  in git commands (`sE/sE/.git/...`) and `punk sync` failed (#61)
 ## 0.8.0 - 2026-11-29
 
 Fewer secrets slip into a store: `.env`-style lines are blocked, and dotfiles in skill folders are never

@@ -206,7 +206,7 @@ def sha(data: bytes) -> str:
 
 
 def default_home() -> Path:
-    return Path(os.environ.get("PUNK_HOME") or Path.home() / ".punk-records").expanduser()
+    return Path(os.path.abspath(Path(os.environ.get("PUNK_HOME") or Path.home() / ".punk-records").expanduser()))
 
 
 def _slug(s: str) -> str:
@@ -335,7 +335,9 @@ def _make_link(root: Path, rel: str, target: str) -> None:
 
 class Store:
     def __init__(self, root: Path | str | None = None, agent: str | None = None):
-        self.root = Path(root).expanduser() if root else default_home()
+        # Absolute, so git -C <root> never applies a relative --home twice (#61). Not resolved: a
+        # symlinked home keeps the path the user gave.
+        self.root = Path(os.path.abspath(Path(root).expanduser())) if root else default_home()
         self._lock_depth = 0
         self.notices: list[str] = []  # things a command did that the user should hear about
         # who is writing, for tools that show which agent learned what (docs/store-format.md)
