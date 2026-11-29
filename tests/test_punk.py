@@ -2518,6 +2518,10 @@ class TestEncryption(Base):
             with unittest.mock.patch.dict(os.environ, {"PUNK_HOME": "rel-store"}):  # the same through PUNK_HOME
                 self.assertEqual(cli.main(["sync"]), 0)
                 self.assertTrue(Store().root.is_absolute())  # and for callers that pass no home at all
+            if os.name != "nt":  # `..` after a symlink is left to the OS, as before: not collapsed as text
+                (self.tmp / "elsewhere" / "deep").mkdir(parents=True)
+                (self.tmp / "link").symlink_to(self.tmp / "elsewhere" / "deep", target_is_directory=True)
+                self.assertEqual(Store("link/../st").root.resolve(), (self.tmp / "elsewhere" / "st").resolve())
         finally:
             os.chdir(cwd)
 
