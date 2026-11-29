@@ -297,6 +297,19 @@ def _local_link(root: Path, rel: str) -> str | None:
         return OUTSIDE
 
 
+def _remove_clone(root: Path, created: bool) -> None:
+    """Undo a refused clone. git clones only into a missing or empty folder, so everything in an
+    existing one came from the clone; links are removed, never followed."""
+    if created:
+        shutil.rmtree(root, ignore_errors=True)
+        return
+    for child in root.iterdir():
+        if child.is_symlink() or not child.is_dir():
+            child.unlink()
+        else:
+            shutil.rmtree(child, ignore_errors=True)
+
+
 def _planted_message(what: str, planted: list[str]) -> str:
     shown = ", ".join(planted[:5]) + (f" and {len(planted) - 5} more" if len(planted) > 5 else "")
     return (f"{what}: it has a symlink, which punk never commits ({shown}) and which could make punk read "
@@ -385,7 +398,7 @@ class Store:
         """Every symlink in a commit's tree. punk never commits one anywhere in the store (symlinked
         memories are recorded in satellites/*.json), so each was planted. Checked over the whole tree,
         whatever the case: on macOS and Windows, Records/ is records/."""
-        out = self.git("ls-tree", "-r", "-z", "--full-tree", rev, check=False).stdout
+        out = self.git("ls-tree", "-r", "-z", "--full-tree", rev).stdout  # a failure must not pass
         return sorted(entry.split("\t", 1)[1] for entry in out.split("\0")
                       if entry.startswith("120000 ") and "\t" in entry)
 
@@ -482,8 +495,7 @@ class Store:
                     self.git("symbolic-ref", "HEAD", "refs/heads/main")  # empty remote
             planted = self._tree_links("HEAD")
             if planted:
-                if created:
-                    shutil.rmtree(self.root, ignore_errors=True)
+                _remove_clone(self.root, created)
                 raise NeedsAttention(_planted_message(f"the clone of {remote}", planted))
         else:
             self.root.mkdir(parents=True, exist_ok=True)

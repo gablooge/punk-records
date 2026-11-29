@@ -509,6 +509,11 @@ class TestSync(Base):
         with self.assertRaises(NeedsAttention):
             d.init(str(remote), machine="d", track_global=False)
         self.assertFalse(d.root.exists())  # the refused clone is not left behind
+        e_store = Store(self.tmp / "e-store")
+        e_store.root.mkdir()  # a folder that already exists, empty: emptied again, kept
+        with self.assertRaises(NeedsAttention):
+            e_store.init(str(remote), machine="e", track_global=False)
+        self.assertEqual(list(e_store.root.iterdir()), [])
         a.git("rm", "-q", "--cached", f"Records/{sid}/evil.md")
         a.git("commit", "-qm", "removed")
         a.git("push", "-q", "origin", "HEAD")
