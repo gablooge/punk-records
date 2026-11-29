@@ -2022,6 +2022,14 @@ class TestHooks(Base):
         self.assertEqual(self.cli("install-hooks", "--uninstall")[0], 0)
         self.assertIn(note, self.settings.read_bytes().decode("utf-8"))
 
+    def test_install_survives_a_lone_surrogate(self):
+        """Valid JSON can hold an unpaired \\ud800, which UTF-8 cannot encode: keep it escaped."""
+        self.settings.parent.mkdir(parents=True)
+        self.settings.write_bytes(b'{"env": {"X": "\\ud800", "NOTE": "caf\xc3\xa9"}}')
+        self.assertEqual(self.cli("install-hooks")[0], 0)
+        after = json.loads(self.settings.read_bytes().decode("utf-8"))
+        self.assertEqual(after["env"], {"X": "\ud800", "NOTE": "caf\u00e9"})
+
     def test_install_merges_and_is_idempotent(self):
         self.settings.parent.mkdir(parents=True)
         mine = {"type": "command", "command": "echo hi"}
