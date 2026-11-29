@@ -33,7 +33,16 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse
 
 from . import secrets
-from .discover import AUTO_MEMORY, auto_memory_dir, followed_target, is_memory_path, local_path, never_memory, scan
+from .discover import (
+    AUTO_MEMORY,
+    auto_memory_dir,
+    followed_target,
+    is_memory_path,
+    local_path,
+    never_memory,
+    scan,
+    under,
+)
 
 GLOBAL_ID = "global"
 
@@ -729,6 +738,10 @@ class Store:
                     synced[rel] = {"local": loc, "record": sha(out)}
             found_set = set(found)
             for rel in sorted(set(synced) - found_set):
+                if under(rel, scanned.duplicate_links):  # a link here; another machine may have it for real
+                    if not dry_run:
+                        del synced[rel]
+                    continue
                 target = dest / rel
                 if not target.is_file():
                     if not dry_run:
@@ -875,6 +888,12 @@ class Store:
             kind = self._kind(sid)
             synced = state["synced"].setdefault(sid, {})
             recfiles = _files_under(self.records / sid)
+            if kind == "global":  # never write through a linked folder that duplicates another (#63)
+                dup = scan(root, kind, cfg).duplicate_links
+                for rel in [r for r in recfiles if under(r, dup)]:
+                    recfiles.remove(rel)
+                    if not dry_run:
+                        synced.pop(rel, None)
             actions.extend(self._restore_links(sid, root, kind, cfg, state, recfiles,
                                                force=force, prune=prune, dry_run=dry_run))
             stored_links = self._links(sid)

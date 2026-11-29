@@ -743,8 +743,11 @@ class TestSync(Base):
         (home / ".claude/CLAUDE.md").write_text("- mine\n")
         (xc / "ClaudeAgentConfig").mkdir(parents=True)
         (xc / "ClaudeAgentConfig/agents").symlink_to(home / ".claude/agents", target_is_directory=True)
+        os.symlink("reviewer.md", home / ".claude/agents/alias.md")  # a file link, recorded once too
         found = scan(home, "global")
         self.assertEqual(sorted(found.files), [".claude/CLAUDE.md", ".claude/agents/reviewer.md"])
+        self.assertEqual(sorted(found.links), [".claude/agents/alias.md"])
+        os.unlink(home / ".claude/agents/alias.md")
         self.assertEqual([(rel, "synced there" in why) for rel, why in found.warnings],
                          [("Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig/agents", True)])
         # the whole folder linked: its CLAUDE.md and agents are the same files again
@@ -761,6 +764,11 @@ class TestSync(Base):
         self.assertIn(("skipped", "Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig"),
                       [(x.kind, x.rel) for x in acts])
         self.assertFalse((s.records / "global" / "Library").exists())
+        # spelled differently on a case-insensitive file system: the same folder, found by identity
+        if (home / ".CLAUDE").exists():
+            (xc / "ClaudeAgentConfig").unlink()
+            (xc / "ClaudeAgentConfig").symlink_to(home / ".CLAUDE", target_is_directory=True)
+            self.assertEqual(sorted(scan(home, "global").files), [".claude/CLAUDE.md", ".claude/agents/reviewer.md"])
         # dotfiles: ~/.claude is a link into a dotfiles folder, the only way there: still synced
         (xc / "ClaudeAgentConfig").unlink()
         shutil.move(str(home / ".claude"), str(home / "dotfiles-claude"))
@@ -768,6 +776,65 @@ class TestSync(Base):
         found = scan(home, "global")
         self.assertEqual(sorted(found.files), [".claude/CLAUDE.md", ".claude/agents/reviewer.md"])
         self.assertEqual(found.warnings, [])
+        # a chain: Xcode's folder linked to ~/.claude, itself linked to dotfiles: still stored once
+        (xc / "ClaudeAgentConfig").symlink_to(home / ".claude", target_is_directory=True)
+        found = scan(home, "global")
+        self.assertEqual(sorted(found.files), [".claude/CLAUDE.md", ".claude/agents/reviewer.md"])
+        self.assertEqual([rel for rel, _ in found.warnings],
+                         ["Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig"])
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_a_linked_folder_leaves_another_machines_real_folder_alone(self):
+        """#63, review: A has Xcode's agents folder as a link to ~/.claude/agents, B has it as a real
+        folder. A must not delete B's records, write B's files through its link into ~/.claude, or
+        conflict on every sync; B keeps syncing its folder."""
+        xc_rel = "Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig/agents"
+        remote = self.tmp / "remote.git"
+        git("init", "-q", "--bare", str(remote), cwd=self.tmp)
+        home_a, home_b = self.tmp / "home-a", self.tmp / "home-b"
+        (home_a / ".claude/agents").mkdir(parents=True)
+        (home_a / ".claude/agents/r.md").write_text("- r from a\n")
+        (home_a / xc_rel).parent.mkdir(parents=True)
+        (home_a / xc_rel).symlink_to(home_a / ".claude/agents", target_is_directory=True)
+        xc_cmd = xc_rel.replace("/agents", "/commands")
+        (home_a / ".claude/commands").mkdir(parents=True)  # empty here: only the folder says it is a duplicate
+        (home_a / xc_cmd).symlink_to(home_a / ".claude/commands", target_is_directory=True)
+        (home_b / xc_cmd).mkdir(parents=True)
+        (home_b / xc_cmd / "ship.md").write_text("- ship from b\n")
+        (home_b / xc_rel).mkdir(parents=True)
+        (home_b / xc_rel / "r.md").write_text("- r in xcode on b\n")
+        (home_b / xc_rel / "b-only.md").write_text("- only b\n")
+
+        def at(home):
+            return unittest.mock.patch.dict(os.environ, {"HOME": str(home)})
+        with at(home_b):
+            b = Store(self.tmp / "b-store")
+            b.init(machine="b")
+            git("remote", "add", "origin", str(remote), cwd=b.root)
+            b.sync()
+        with at(home_a):
+            a = Store(self.tmp / "a-store")
+            a.init(str(remote), machine="a")
+            acts = a.sync()
+            self.assertNotIn("conflict", [x.kind for x in acts])
+            self.assertFalse((home_a / ".claude/agents/b-only.md").exists())  # not written through the link
+            self.assertFalse((home_a / ".claude/commands/ship.md").exists())  # nor through an empty folder's
+            self.assertEqual((home_a / ".claude/agents/r.md").read_text(), "- r from a\n")
+            self.assertIn(("skipped", xc_rel), [(x.kind, x.rel) for x in acts])
+            for rel in ("r.md", "b-only.md"):  # B's records are left in the store
+                self.assertTrue((a.records / "global" / xc_rel / rel).is_file(), rel)
+            self.assertNotIn("conflict", [x.kind for x in a.sync()])
+        with at(home_b):
+            b.sync()
+            b.restore(prune=True)
+            self.assertEqual((home_b / xc_rel / "b-only.md").read_text(), "- only b\n")
+            self.assertEqual((home_b / xc_rel / "r.md").read_text(), "- r in xcode on b\n")
+            self.assertTrue((home_b / ".claude/agents/r.md").is_file())  # A's own agent, synced normally
+            # B turns its real Xcode folder into a link too: its save leaves the records for others
+            shutil.rmtree(home_b / xc_rel)
+            (home_b / xc_rel).symlink_to(home_b / ".claude/agents", target_is_directory=True)
+            b.sync()
+            self.assertTrue((b.records / "global" / xc_rel / "b-only.md").is_file())
 
     def test_xcode_agent_memories(self):
         """Agents run inside Xcode keep their own config under ~/Library/Developer/Xcode/CodingAssistant
@@ -1677,7 +1744,7 @@ class TestSymlinks(Base):
         os.symlink(str(self.tmp / "outside.md"), p / "napkin.md")
         os.symlink("missing.md", p / "CLAUDE.local.md")
         os.symlink("CLAUDE.md", p / "notes.txt")  # not a memory path: ignored silently
-        files, links, warnings, followed = scan(p)
+        files, links, warnings, followed, _ = scan(p)
         self.assertEqual(followed, {})
         self.assertEqual(files, ["CLAUDE.md"])
         self.assertEqual(discover(p), ["CLAUDE.md"])
