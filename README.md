@@ -52,7 +52,8 @@ offline network.
 | Global (`$HOME`) | `~/.claude/CLAUDE.md`, `~/.claude/napkin.md`, `~/.claude/{commands,agents,skills}/*`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`, `~/.config/goose/.goosehints`, and the same for agents run inside Xcode under `~/Library/Developer/Xcode/CodingAssistant/` (`ClaudeAgentConfig/`, `codex/`, `gemini/`, also `gemini/.gemini/GEMINI.md`) |
 
 Never captured, whatever the patterns: anything in a `.trash` folder (Claude Code keeps deleted skills in
-`.claude/skills/.trash`) and the `.punk-bak` copies `restore --force` leaves behind.
+`.claude/skills/.trash`), the `.punk-bak` copies `restore --force` leaves behind, and dotfiles inside skill,
+command and agent folders (`.env`, `.credentials.json`, ...), which are reported as skipped.
 
 Run `punk scan` to see what would be captured. To add your own patterns, put globs in `punk.json`
 inside the store (`{"include": ["docs/ai/*.md"], "exclude": []}`).
@@ -472,7 +473,9 @@ example) can rely on its layout, described in
 ## Safety
 
 - **Secret scanning.** Before a file enters the store it is checked for API keys (Anthropic, OpenAI,
-  AWS, GitHub, Slack, Google, Stripe), private keys, and `password=...`-style assignments. A matching
+  AWS, GitHub, Slack, Google, Stripe), private keys, `password=...`-style assignments, and `.env`-style
+  lines whose key names a secret (`DATABASE_PASSWORD=...`, `GITHUB_TOKEN: ...`; code that reads a secret
+  from somewhere, such as `os.environ[...]`, does not count). A matching
   file is blocked by default. You can pass `--redact` to store it with secrets replaced, or put
   `punk:allow` on a line to mark a false positive.
 - **Restricted writes.** `restore` only writes paths that match the memory patterns. It never writes

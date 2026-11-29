@@ -24,6 +24,49 @@ PATTERNS = [
 _PLACEHOLDER = re.compile(r"(?i)example|placeholder|your|change-?_?me|dummy|sample|redacted|fake|todo")
 _COMPILED = [(name, re.compile(rx)) for name, rx in PATTERNS]
 
+# `KEY=value` / `KEY: value` lines (.env files, YAML, shell exports) whose key names a secret (#62).
+# The generic pattern above needs a word boundary before the key, so it misses DATABASE_PASSWORD or
+# GITHUB_TOKEN, and a 16-character value, so it misses most passwords.
+# Also JSON (`"KEY": "value"`, `{"key": ...}`) and docker-compose list items (`- KEY=value`).
+_ENV_LINE = re.compile(r"(?m)^[ \t]*(?:(?P<pre>[-{,])[ \t]*)?(?:export[ \t]+)?"
+                       r"[\"']?(?P<key>[A-Za-z_][A-Za-z0-9_.-]*)[\"']?"
+                       r"(?P<sp1>[ \t]*)(?P<sep>[:=])(?P<sp2>[ \t]*)(?P<q>[\"']?)(?P<value>[^\s\"']{8,})")
+# A key is judged by its words (snake_case, kebab, dotted and camelCase split): DB_PASS and authToken
+# name a secret; tokenizer, OLDPWD and token_count do not.
+_SECRET_WORDS = {"pass", "passwd", "password", "pwd", "secret", "secrets", "token", "credential",
+                 "credentials", "apikey"}
+_SECRET_PAIRS = {("api", "key"), ("private", "key"), ("access", "key"), ("secret", "key"), ("auth", "key")}
+# A last word that names where a secret is, or something about it, rather than the secret itself.
+_NOT_A_SECRET = re.compile(r"url|uri|path|file|dir|name|host|port|endpoint|id|type|expiry|expires|ttl|header"
+                           r"|count|length|len|min|max|hash|sha\d*|md5|lifetime|helper|size|limit|ref")
+
+
+def _words(name: str) -> list[str]:
+    return [w for w in re.split(r"[_.\-]+", re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name).lower()) if w]
+
+
+def _secret_key(key: str) -> bool:
+    words = _words(key)
+    if not words or _NOT_A_SECRET.fullmatch(words[-1]):
+        return False
+    return any(w in _SECRET_WORDS for w in words) or any(p in _SECRET_PAIRS for p in zip(words, words[1:]))
+_LITERALS = {"true", "false", "null", "none", "undefined"}
+# redis://:pw@host, mysql://user:pw@host. Like urlsplit, the password runs to the last @ before the
+# host, so p@ssw0rd99 in postgres://app:p@ssw0rd99@db/app is read whole.
+# The user part stops at its first `:`, so a long run of colons cannot backtrack (once 42 s for 100k
+# characters), and a `:` in the password is kept, as urlsplit keeps it. `?` and `#` end the password.
+_URL_CREDENTIALS = re.compile(r"://[^/\s@:]*:(?P<pw>[^/\s?#]+)@[^/\s@?#]*(?=[/?#\s]|$)")
+_TEMPLATE = re.compile(r"%\(\w+\)s|%\w+%")  # %(pw)s, %PASSWORD%
+# Code rather than a value: a call, an index, a statement end, or a dotted name (os.environ, page.token).
+_CODE = re.compile(r"[()\[\]{};,`=]|^[A-Za-z_]\w*(?:\.\w+)+$")
+
+
+def _looks_real(value: str) -> bool:
+    """A secret has a digit, or mixed case and a symbol; test fixtures like `fixture-key` do not."""
+    if re.search(r"\d", value):
+        return True
+    return bool(re.search(r"[a-z]", value) and re.search(r"[A-Z]", value) and re.search(r"[^A-Za-z0-9]", value))
+
 
 @dataclass
 class Hit:
@@ -60,6 +103,42 @@ def scan(text: str) -> list[Hit]:
                 continue
             taken.append((s, e))
             hits.append(Hit(name, text.count("\n", 0, s) + 1, s, e))
+    for m in _ENV_LINE.finditer(text):
+        key, value = m.group("key"), m.group("value")
+        if not _secret_key(key):
+            continue
+        identifier = not m.group("q") and re.fullmatch(r"[A-Za-z_]\w*", value)
+        if identifier and m.group("pre") in ("{", ","):
+            continue  # `{ token: authToken2 }`: an object literal in code (JSON quotes its values)
+        if (identifier and m.group("sep") == "=" and m.group("sp1") and m.group("sp2")
+                and {w.rstrip("0123456789") for w in _words(value)} & set(_words(key))):
+            continue  # `token = token_v2`: code naming a variable after the key (INI values are caught)
+        if "://" in value:  # a URL is judged by the password in it, if any (DSNs carry ?a=b, [::1], h1,h2)
+            cred = _URL_CREDENTIALS.search(value)
+            if not cred:
+                continue  # a URL or a vault reference (op://, vault://)
+            pw = cred.group("pw")
+            if pw[0] in "$<{" or _TEMPLATE.fullmatch(pw) or _placeholder(pw) or not _looks_real(pw):
+                continue  # postgres://app:${DB_PASS}@db, postgres://user:password@localhost
+        else:
+            rest = text[m.end("value"): (text.find("\n", m.end("value")) + 1 or len(text) + 1) - 1].strip()
+            if m.group("q") and rest.startswith(m.group("q")):
+                rest = rest[1:].strip()  # the closing quote of `- password: "S3cret123"` is not prose
+            if m.group("pre") == "-" and m.group("sep") == ":" and rest and not rest.startswith("#"):
+                continue  # `- secret: rotated2x per year`: a Markdown list item, prose
+            if value[0] in "$<{" or value.lower() in _LITERALS or _placeholder(value):
+                continue  # a reference (${VAR}, $VAR), a <placeholder>, or documentation
+            if _CODE.search(value) or not _looks_real(value):
+                continue  # code that reads a secret from somewhere, or a test fixture
+        s, e = m.span("value")
+        if any(s < te and ts < e for ts, te in taken):
+            continue
+        line_start = text.rfind("\n", 0, s) + 1
+        line_end = text.find("\n", s)
+        if ALLOW_MARKER in text[line_start: line_end if line_end != -1 else len(text)]:
+            continue
+        taken.append((s, e))
+        hits.append(Hit("env-secret", text.count("\n", 0, s) + 1, s, e))
     return sorted(hits, key=lambda h: h.start)
 
 

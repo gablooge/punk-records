@@ -81,6 +81,109 @@ class TestSecrets(unittest.TestCase):
         self.assertEqual([h.kind for h in hits], ["anthropic-key", "aws-access-key"])
         self.assertNotIn("sk-ant", secrets.redact(text))
 
+    def test_env_style_secrets(self):
+        """#62: `KEY=value` and `KEY: value` lines whose key names a secret, in any file."""
+        secret = [
+            "DATABASE_PASSWORD=hunter2hunter2",
+            'export GITHUB_TOKEN="abcd1234efgh5678"',
+            "client_secret: Zx9!mQ2#pL7@vB4%",
+            "MY_API_KEY = 0f3a9c2e7b1d",
+            "  AUTH_TOKEN: 'k3y-w1th-d4shes'",
+            "STRIPE_PRIVATE_KEY=prv_8a7b6c5d4e",
+            "db_pwd=Tr0ub4dor&3x",
+            "DB_PASS=Tr0ub4dor&3",
+            '  "GITHUB_TOKEN": "abc123def456ghi7",',
+            '{"password": "S3cretPassw0rd"}',
+            "  - POSTGRES_PASSWORD=S3cret123",
+            '  - "POSTGRES_PASSWORD=S3cret123"',
+            "authToken: Xy9kLm2pQr7s",
+            '  "apiKey": "k3yValue9876",',
+            # INI, .pypirc, .my.cnf: spaces around `=`, unquoted (review round 2)
+            "API_TOKEN = abc123def456",
+            "password = Hunter2isGreat",
+            "secret_key = Abc123xyz",
+            "password = hashed_pw1",  # Python code reads the same; mark it punk:allow if it is code
+            # a URL with a password in it, and quoted list items (review round 3)
+            "REDIS_PASSWORD=redis://:S3cretPw9@cache/0",
+            "db_password: mysql://root:S3cretPw9@localhost/x",
+            '- password: "S3cret123"',
+            "  - password: 'S3cret123'",
+            '- password: "S3cret123"\r',
+            # real DSNs carry query strings, IPv6 hosts and host lists (review round 4)
+            "DB_PASSWORD=postgres://u:S3cretPw9@h:5432/db?sslmode=require",
+            "MONGO_SECRET=mongodb+srv://u:S3cretPw9@c.x.net/?retryWrites=true&w=majority",
+            "PG_PASSWORD=postgresql://u:S3cretPw9@[::1]:5432/db",
+            "DB_PASSWORD=postgres://u:S3cretPw9@h1:5432,h2:5432/db",
+            # an unencoded @ in the password, and a percent-encoded first character (review round 5)
+            "DB_PASSWORD=postgres://app:p@ssw0rd99@db:5432/app",
+            "DB_PASSWORD=postgres://u:%40S3cretPw9@h/db",
+            "DB_PASSWORD=postgres://u:S3cretPw9:x@h/db",  # a : in the password (review round 6)
+        ]
+        for text in secret:
+            self.assertEqual([h.kind for h in secrets.scan(text)], ["env-secret"], text)
+        fine = [
+            "API_KEY=your-api-key",
+            "TOKEN_URL=https://auth.example.com/token",
+            "PASSWORD=${DB_PASSWORD}",
+            "SECRET=$VAULT_SECRET",
+            "api_key: <your key here>",
+            "GITHUB_TOKEN=",
+            "TOKEN: string",
+            "SECRET_PATH=/etc/app/secret",
+            "The token expires after an hour, so set TOKEN again.",
+            "PASSWORD=hunter2hunter2  # punk:allow",
+            "ACCESS_KEY_ID=true",
+            # each refused by one check only (digits, no placeholder word, no code characters)
+            "TOKEN_URL=https://auth.acme.io/v2/token",
+            "SECRET_PATH=/etc/app2/secret",
+            "SECRET=$VAULT_SECRET_2",
+            "API_KEY=<key-from-dashboard-1>",
+            # code and test fixtures, as found in real skills (all were flagged by a first version)
+            'api_key = os.environ.get("GEMINI_API_KEY")',
+            'process.env.GEMINI_API_KEY = "fixture-key";',
+            "  token = page.token;",
+            "credentials = service_account.Credentials.from_service_account_file(path)",
+            "self.credentials = Mock()",
+            "Tokens: `{default: 1}`",
+            "secret = 'secret-value'",
+            "  const secret = auth.secret;",
+            # keys that only contain a secret word, camelCase locations, and code (review round 1)
+            "tokenUrl: https://acme.io/v2/token",
+            "secretsDir: /etc/app2",
+            "secretName: tls-cert-2024",
+            "tokenizer: cl100k_base",
+            "token_count: 12345678",
+            "PASSWORD_MIN_LENGTH=12345678",
+            "secret_sha256: 9f86d081884c7d659a2feaa0c55ad015",
+            "OLDPWD=/Users/x/Projects2",
+            "credential.helper=osxkeychain2",
+            "token = token_v2",
+            # object literals in code, prose in Markdown lists, references (review round 2)
+            "  { token: authToken2 }",
+            "  , password: userPass2",
+            "- secret: rotated2x per year",
+            "- secret: op://vault/item2",
+            "SECRET_STORE=vault://kv/app2/db",
+            "db_password: postgres://user:password@localhost:5432/db?sslmode=disable",
+            "DB_PASSWORD=postgres://app:${DB_PASS}@db:5432/app",
+            "DB_PASSWORD=postgres://u:%(pw)s@h/db",
+            "DB_PASSWORD=postgres://u:%DB_PASS2%@h/db",  # only the template check refuses this one
+            "secret_link: https://x.io/a:S3cretPw9@c",
+            "DB_PASSWORD=postgres://u:pw@h?x=S3cretPw9@y",  # an @ in the query is not the password
+            "secretKeyRef: abc-key-2",
+            "secret_ref: vault/kv/app2",
+        ]
+        for text in fine:
+            self.assertEqual(secrets.scan(text), [], text)
+
+    def test_env_secret_scan_stays_linear(self):
+        """A long value of colons after :// once took 42 s for 100k characters (review of #67)."""
+        import time
+        for value in ("x://" + ":" * 100_000, "a://" + "a:" * 50_000, "x://u:" + "@" * 100_000):
+            start = time.monotonic()
+            secrets.scan(f"DB_PASSWORD={value}\n")
+            self.assertLess(time.monotonic() - start, 2.0, value[:12])
+
     def test_generic_secret_ignores_placeholders(self):
         placeholders = [
             "Set api_key: YOUR_API_KEY_GOES_HERE in the config.",
@@ -546,6 +649,86 @@ class TestSync(Base):
             s.init(str(remote), machine=name, track_global=False)
             self.assertTrue(s.exists())
             self.assertEqual(s.planted_links(), [])
+
+    def test_dotfiles_in_skill_folders_are_skipped(self):
+        """#62: a `.env` or credentials file in a skill, command or agent folder is never synced, and
+        is reported as skipped; ordinary skill files and the `.claude/.napkin.md` memory still are."""
+        home = Path(os.environ["HOME"])
+        p = self.project("app")
+        keep_project = [".claude/skills/deploy/SKILL.md", ".claude/skills/deploy/run.mjs",
+                        ".claude/agents/reviewer.md", ".claude/.napkin.md"]
+        skip_project = [".claude/skills/deploy/.env", ".claude/skills/deploy/.gitignore",
+                        ".claude/commands/.private/ship.md", ".claude/agents/.credentials.json"]
+        for rel in keep_project + skip_project:
+            (p / rel).parent.mkdir(parents=True, exist_ok=True)
+            (p / rel).write_text("x\n")
+        found = scan(p, "project")
+        self.assertEqual(sorted(found.files), sorted(keep_project))
+        # .credentials.json under a project's agents/ would not sync anyway (only *.md there), and a
+        # .gitignore is skipped quietly: no warning for either
+        warned = [r for r in skip_project if r not in (".claude/agents/.credentials.json",
+                                                       ".claude/skills/deploy/.gitignore")]
+        self.assertEqual(sorted(rel for rel, _ in found.warnings), sorted(warned))
+        xc = "Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig"
+        keep_global = [".claude/skills/pdf/SKILL.md", f"{xc}/skills/pdf/SKILL.md"]
+        skip_global = [".claude/skills/pdf/.env", f"{xc}/skills/pdf/.env", ".claude/commands/.secrets.md"]
+        for rel in keep_global + skip_global + [".claude/skills/.trash/1/x/SKILL.md"]:
+            (home / rel).parent.mkdir(parents=True, exist_ok=True)
+            (home / rel).write_text("x\n")
+        found = scan(home, "global")
+        self.assertEqual(sorted(found.files), sorted(keep_global))
+        self.assertEqual(sorted(rel for rel, _ in found.warnings), sorted(skip_global))  # trash: silent
+        # what the store's own exclude covers is not reported either
+        self.assertEqual(sorted(rel for rel, _ in scan(home, "global", {"exclude": [".claude/skills/pdf/*"]}).warnings),
+                         sorted(r for r in skip_global if not r.startswith(".claude/skills/pdf/")))
+        # nothing to say about .DS_Store, or about a folder the patterns would not take anyway
+        for rel in (".claude/skills/deploy/.DS_Store", "sub/.claude/skills/y/.env"):
+            (p / rel).parent.mkdir(parents=True, exist_ok=True)
+            (p / rel).write_text("x\n")
+        self.assertEqual(sorted(rel for rel, _ in scan(p, "project").warnings), sorted(warned))
+        # one already in a store leaves it on the next save
+        s = Store(self.tmp / "s")
+        s.init(track_global=False)
+        sid = s.track(p)
+        s.save()
+        old = s.records / sid / ".claude" / "skills" / "deploy" / ".env"
+        old.parent.mkdir(parents=True, exist_ok=True)
+        old.write_text("API=1\n")
+        s.git("add", "-A")
+        s.git("commit", "-qm", "an older punk saved it")
+        acts = s.save()
+        self.assertIn(("delete", ".claude/skills/deploy/.env"), [(x.kind, x.rel) for x in acts])
+        self.assertIn(("skipped", ".claude/skills/deploy/.env"), [(x.kind, x.rel) for x in acts])
+        self.assertFalse(old.exists())
+        self.assertTrue((p / ".claude" / "skills" / "deploy" / ".env").is_file())  # local file untouched
+
+    def test_prune_never_deletes_a_file_that_stopped_being_a_memory(self):
+        """When a path becomes a never-memory (an exclude, a dotfile in a skill folder), other machines
+        stop tracking it; `restore --prune` must not delete their local copy (review of #67)."""
+        remote = self.tmp / "remote.git"
+        git("init", "-q", "--bare", str(remote), cwd=self.tmp)
+        a = Store(self.tmp / "a-store")
+        a.init(machine="a", track_global=False)
+        git("remote", "add", "origin", str(remote), cwd=a.root)
+        pa = self.project("a/app")
+        (pa / ".claude" / "skills" / "s").mkdir(parents=True)
+        (pa / ".claude" / "skills" / "s" / "notes.md").write_text("- shared\n")
+        a.track(pa)
+        a.sync()
+        b = Store(self.tmp / "b-store")
+        b.init(str(remote), machine="b", track_global=False)
+        pb = self.project("b/app")
+        b.track(pb)
+        b.sync()
+        self.assertTrue((pb / ".claude" / "skills" / "s" / "notes.md").is_file())
+        (a.root / "punk.json").write_text(json.dumps({"include": [], "exclude": [".claude/skills/s/*"]}))
+        a.git("add", "-A")
+        a.git("commit", "-qm", "exclude it")
+        a.sync()
+        b.sync()
+        b.restore(prune=True)
+        self.assertEqual((pb / ".claude" / "skills" / "s" / "notes.md").read_text(), "- shared\n")
+        self.assertEqual([x.kind for x in b.restore(prune=True)], [])  # no longer tracked, nothing to say
 
     def test_xcode_agent_memories(self):
         """Agents run inside Xcode keep their own config under ~/Library/Developer/Xcode/CodingAssistant

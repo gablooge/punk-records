@@ -929,6 +929,10 @@ class Store:
                     dst.write_bytes(rdata)
                     synced[rel] = {"local": rec, "record": rec}
             for rel in sorted(set(synced) - set(recfiles) - set(stored_links)):
+                if never_memory(rel, cfg):  # stopped being a memory (excluded, a tool dotfile, ...):
+                    if not dry_run:         # stop tracking it, never delete the local copy
+                        del synced[rel]
+                    continue
                 dst = local_path(root, rel)
                 if dst.is_symlink() and not (kind == "global" and followed_target(root, dst, cfg)):
                     continue  # became a symlink here; `punk save` records it
