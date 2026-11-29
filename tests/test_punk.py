@@ -1261,7 +1261,11 @@ class TestSessionCommand(Base):
         other_id = c.track(other)
         c.save()
         before = c.git("rev-parse", "HEAD").stdout.strip()
+        a_head = self.a.git("rev-parse", "HEAD").stdout.strip()
         acts = c.import_bundle(bundle)
+        self.assertTrue(any("joined" in n for n in c.notices))
+        joined = c.git("log", "-1", "--grep=^join", "--format=%P").stdout.split()
+        self.assertEqual(joined, [a_head])  # linear: the join commit sits on the bundle's head
         self.assertIn(("conflict", "CLAUDE.md"), [(x.kind, x.rel) for x in acts])
         self.assertEqual((c_app / "CLAUDE.md").read_text(), "- from c\n")
         self.assertEqual((c_app / "AGENTS.md").read_text(), "- agents from a\n")
@@ -1282,6 +1286,8 @@ class TestSessionCommand(Base):
             c.import_bundle(foreign)
         self.assertIn("not a punk store", str(e.exception))
         self.assertEqual(c.git("rev-parse", "HEAD").stdout, head)
+        self.assertEqual(c.git("for-each-ref", "--format=%(objectname)", "refs/punk/before-join/").stdout.split(),
+                         [before])  # no second backup for the refused bundle
 
     def test_a_store_started_separately_joins_the_remote(self):
         """#51: a store from its own `punk init` adopts the remote's history instead of never merging.
@@ -2775,8 +2781,12 @@ class TestEncryption(Base):
         other_id = c.track(other)
         c.save()
         before = c.git("rev-parse", "HEAD").stdout.strip()
+        a_head = a.git("rev-parse", "HEAD").stdout.strip()
         self.crypt(c).setup(str(self.remote))
         acts = c.sync()
+        self.assertTrue(any("joined" in n for n in c.notices))
+        joined = c.git("log", "-1", "--grep=^join", "--format=%P").stdout.split()
+        self.assertEqual(joined, [a_head])  # one commit on top of the remote's history: linear
         self.assertIn(("conflict", "CLAUDE.md"), [(x.kind, x.rel) for x in acts])
         self.assertEqual((pc / "CLAUDE.md").read_text(), "- from c\n")  # never overwritten
         self.assertEqual((pc / "AGENTS.md").read_text(), "- agents from a\n")  # the remote's, restored
