@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fnmatch
 import functools
 import os
@@ -356,12 +357,25 @@ def _last_link(root: Path, path: Path) -> str | None:
 
 def _identity(path: Path) -> tuple:
     """The same folder however it is spelled or linked to (case-insensitive file systems too).
-    A folder not there yet is known by the path it would be at, links followed."""
+    A folder not there yet is known by its nearest existing folder, links followed, and the rest of
+    its path (case folded: at worst a link to a folder not there yet is skipped until it exists).
+    A symlink loop is never the same as anything."""
     try:
         st = path.stat()
-    except OSError:
-        return ("path", os.path.realpath(path))
-    return ("id", st.st_dev, st.st_ino)
+        return ("id", st.st_dev, st.st_ino)
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            return ("loop", str(path))
+    here, rest = Path(os.path.realpath(path)), []
+    while True:
+        try:
+            st = here.stat()
+            return ("missing", st.st_dev, st.st_ino, tuple(reversed(rest)))
+        except OSError:
+            if here.parent == here:
+                return ("path", str(path))
+            rest.append(here.name.casefold())
+            here = here.parent
 
 
 def _link_count(root: Path, path: Path) -> int:
@@ -373,9 +387,9 @@ def _link_count(root: Path, path: Path) -> int:
 
 
 def _duplicate_note(root: Path, link: str) -> str:
-    target = (root / link).resolve()
+    target = Path(os.path.realpath(root / link))  # Path.resolve raises on a loop before 3.10
     try:
-        shown = target.relative_to(root.resolve()).as_posix()
+        shown = target.relative_to(os.path.realpath(root)).as_posix()
     except ValueError:
         shown = str(target)
     return f"a link to {shown}, which is synced there; not synced twice"

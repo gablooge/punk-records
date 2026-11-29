@@ -836,6 +836,40 @@ class TestSync(Base):
         self.assertEqual(sorted(scan(home, "global").duplicate_links), [str((xc / "agents").relative_to(home))])
 
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_odd_links_are_compared_safely(self):
+        """#63, review round 4: a symlink loop is never a duplicate and does not stop the scan; the
+        folder of a single-file pattern (Xcode's codex/AGENTS.md) is compared; a link to a folder
+        not there yet is matched however it is spelled, where the file system ignores case."""
+        home = Path(os.environ["HOME"])
+        xc = home / "Library/Developer/Xcode/CodingAssistant"
+        (home / ".claude").mkdir()
+        (home / ".claude/CLAUDE.md").write_text("- mine\n")
+        (home / ".claude/agents").symlink_to(home / ".claude/agents2", target_is_directory=True)
+        (home / ".claude/agents2").symlink_to(home / ".claude/agents", target_is_directory=True)
+        (xc / "ClaudeAgentConfig").mkdir(parents=True)
+        (xc / "ClaudeAgentConfig/agents").symlink_to(home / ".claude/agents", target_is_directory=True)
+        found = scan(home, "global")
+        self.assertEqual((found.files, sorted(found.duplicate_links)), ([".claude/CLAUDE.md"], []))
+        for link in (home / ".claude/agents", home / ".claude/agents2", xc / "ClaudeAgentConfig/agents"):
+            link.unlink()
+        # codex: only the single-file pattern codex/AGENTS.md names Xcode's folder
+        (home / ".codex").mkdir()
+        (home / ".codex/AGENTS.md").write_text("- codex\n")
+        (xc / "codex").symlink_to(home / ".codex", target_is_directory=True)
+        found = scan(home, "global")
+        self.assertIn(".codex/AGENTS.md", found.files)
+        self.assertNotIn("Library/Developer/Xcode/CodingAssistant/codex/AGENTS.md", found.files)
+        self.assertEqual(sorted(found.duplicate_links), ["Library/Developer/Xcode/CodingAssistant/codex"])
+        probe = home / "CaseProbe"
+        probe.mkdir()
+        insensitive = (home / "caseprobe").exists()
+        probe.rmdir()
+        if insensitive:  # ~/.claude has no agents/ yet; Xcode's agents links to ~/.CLAUDE/Agents
+            (xc / "ClaudeAgentConfig/agents").symlink_to(home / ".CLAUDE/Agents", target_is_directory=True)
+            self.assertIn("Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig/agents",
+                          scan(home, "global").duplicate_links)
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_a_linked_folder_leaves_another_machines_real_folder_alone(self):
         """#63, review: A has Xcode's agents folder as a link to ~/.claude/agents, B has it as a real
         folder. A must not delete B's records, write B's files through its link into ~/.claude, or
