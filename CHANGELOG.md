@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 - 2026-11-29
+
+Xcode's agents join the global satellite, and a shared store is safer: an encrypted remote cannot lock
+machines out, a remote cannot plant symlinks, and Claude Code's skill trash is never synced.
 
 - Encrypted remotes: a machine that joined with its own key encrypted its first push to that key
   only, so every other machine lost access to the remote. Each push now also writes
