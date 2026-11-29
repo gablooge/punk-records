@@ -618,11 +618,16 @@ class Store:
                 actions.append(Action("missing", sid, note=moved))
                 continue
             kind = self._kind(sid)
+            dest = self.records / sid
+            if self._leaves_records(dest):
+                actions.append(Action("blocked", sid, note=f"its store folder records/{sid} is or passes "
+                                      "through a symlink, which a remote can plant; not saved. Check the "
+                                      "store (`punk git status`) and remove the link."))
+                continue
             scanned = scan(root, kind, cfg)
             found, local_links = scanned.files, scanned.links
             actions.extend(Action("skipped", sid, rel, why) for rel, why in scanned.warnings)
             synced = state["synced"].setdefault(sid, {})
-            dest = self.records / sid
             for rel in found:
                 data = local_path(root, rel).read_bytes()
                 loc = sha(data)
@@ -684,6 +689,17 @@ class Store:
             n = sum(a.kind in ("add", "update", "delete") for a in actions)
             self.commit(message or f"save {n} memories from {state['machine']}")
         return actions
+
+    def _leaves_records(self, dest: Path) -> bool:
+        """True if records/<sid> is, or passes through, a symlink: git keeps links, so a remote can
+        point a satellite's store folder anywhere, and save would write and sweep there."""
+        top = self.records
+        path = top
+        for part in dest.relative_to(top).parts:
+            path = path / part
+            if path.is_symlink():
+                return True
+        return top.is_symlink()
 
     def _save_links(self, sid: str, local: dict[str, str], state: dict, *, force: bool,
                     dry_run: bool) -> list[Action]:
@@ -799,6 +815,11 @@ class Store:
                 actions.append(Action("missing", sid, note=moved))
                 continue
             kind = self._kind(sid)
+            if self._leaves_records(self.records / sid):
+                actions.append(Action("blocked", sid, note=f"its store folder records/{sid} is or passes "
+                                      "through a symlink, which a remote can plant; not restored. Check "
+                                      "the store (`punk git status`) and remove the link."))
+                continue
             synced = state["synced"].setdefault(sid, {})
             recfiles = _files_under(self.records / sid)
             actions.extend(self._restore_links(sid, root, kind, cfg, state, recfiles,

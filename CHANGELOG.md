@@ -11,7 +11,11 @@
 - Never synced as memories: anything in a `.trash` folder (Claude Code's deleted skills, about 1,850
   files on two real machines) and the `.punk-bak` copies `restore --force` leaves, which `skills/*`
   used to pick up. Such files already in a store, and files the store's `exclude` now matches, are
-  removed from it by the next save on any machine tracking that satellite (local files untouched)
+  removed from it by the next save on any machine tracking that satellite (local files untouched). In a
+  shared or team store, an `exclude` one person adds removes everyone's store copies of what it matches
+- `save` and `restore` refuse a satellite whose store folder is, or passes through, a symlink. git keeps
+  links, so a remote could point one outside the store, where save would write (and the new clean-up
+  would delete) and restore would copy files into projects
 - Xcode: memories, commands, agents and skills of the agents run inside Xcode (Claude Agent,
   Codex, Gemini, under `~/Library/Developer/Xcode/CodingAssistant/`) are part of the global
   satellite (Gemini's also as `gemini/.gemini/GEMINI.md`); Xcode's MCP list and the agents'

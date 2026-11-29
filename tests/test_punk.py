@@ -381,6 +381,35 @@ class TestSync(Base):
         self.assertEqual([(x.kind, x.rel) for x in b.sync()], [("blocked", "docs/agents.md")])
         self.assertFalse((pb / ".claude").exists())  # never restored here
 
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_a_symlinked_store_folder_is_never_written_or_swept(self):
+        """A remote can turn records/<sid> into a symlink out of the store (git stores it as a link).
+        save must not follow it: not to write memories there, not to delete what an exclude matches."""
+        s = Store(self.tmp / "s")
+        s.init(track_global=False)
+        p = self.project("app")
+        (p / "CLAUDE.md").write_text("v1\n")
+        sid = s.track(p)
+        s.save()
+        outside = self.tmp / "outside"
+        (outside / "Documents").mkdir(parents=True)
+        (outside / "Documents" / "taxes.pdf").write_text("keep me\n")
+        shutil.rmtree(s.records / sid.split("/")[0])
+        (s.records / sid).parent.mkdir(parents=True)
+        (s.records / sid).symlink_to(outside, target_is_directory=True)
+        (s.root / "punk.json").write_text(json.dumps({"include": [], "exclude": ["Documents/*"]}))
+        (p / "CLAUDE.md").write_text("v2\n")
+        acts = s.save()
+        self.assertTrue((outside / "Documents" / "taxes.pdf").is_file())
+        self.assertFalse((outside / "CLAUDE.md").exists())
+        self.assertEqual([(x.kind, x.sat) for x in acts], [("blocked", sid)])
+        self.assertIn("symlink", acts[0].note)
+        # restore must not copy files from wherever the link points into the project either
+        (outside / "AGENTS.md").write_text("read from outside the store\n")
+        acts = s.restore()
+        self.assertFalse((p / "AGENTS.md").exists())
+        self.assertEqual([(x.kind, x.sat) for x in acts], [("blocked", sid)])
+
     def test_xcode_agent_memories(self):
         """Agents run inside Xcode keep their own config under ~/Library/Developer/Xcode/CodingAssistant
         (Claude Agent, Codex, Gemini); their memories, commands, agents and skills are global memories.

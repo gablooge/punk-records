@@ -231,7 +231,7 @@ class Crypt:
         """Refuse a push that would drop a key the remote bundle is encrypted to. The key list comes
         from the remote, so it only ever holds a push back; it never adds a recipient."""
         mine = set(self.recipients())
-        missing = [k for k in self.remote_keys or [] if k not in mine]
+        missing = [k for k in dict.fromkeys(self.remote_keys or []) if k not in mine]
         if missing:
             raise PushWithheld(
                 "not pushed: the remote is encrypted to keys this machine does not encrypt to, so a push "
