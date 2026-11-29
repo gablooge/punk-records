@@ -2010,6 +2010,18 @@ class TestHooks(Base):
         return [(event, g.get("matcher"), h["args"][-1]) for event, groups in settings.get("hooks", {}).items()
                 for g in groups for h in g["hooks"] if "punk_records" in h.get("args", [])]
 
+    def test_install_keeps_non_ascii_text(self):
+        """#60: install-hooks rewrote settings.json with every non-ASCII character escaped."""
+        self.settings.parent.mkdir(parents=True)
+        note = "Caf\u00e9 in Jakarta \u2713 \u65e5\u672c"
+        self.settings.write_bytes(json.dumps({"env": {"NOTE": note}}, indent=2, ensure_ascii=False).encode())
+        self.assertEqual(self.cli("install-hooks")[0], 0)
+        text = self.settings.read_bytes().decode("utf-8")
+        self.assertIn(note, text)
+        self.assertNotIn("\\u00e9", text)
+        self.assertEqual(self.cli("install-hooks", "--uninstall")[0], 0)
+        self.assertIn(note, self.settings.read_bytes().decode("utf-8"))
+
     def test_install_merges_and_is_idempotent(self):
         self.settings.parent.mkdir(parents=True)
         mine = {"type": "command", "command": "echo hi"}

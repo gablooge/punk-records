@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `punk install-hooks` keeps non-ASCII text in `~/.claude/settings.json` as written, instead of rewriting it as
+  `\uXXXX` escapes (#60)
+
 ## 0.8.0 - 2026-11-29
 
 Fewer secrets slip into a store: `.env`-style lines are blocked, and dotfiles in skill folders are never
