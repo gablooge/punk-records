@@ -1243,6 +1243,52 @@ class TestSessionCommand(Base):
         self.assertEqual(c.branch(), "main")
         self.assertTrue((c.root / "records" / self.sid / "CLAUDE.md").is_file())
 
+    def test_import_joins_a_bundle_from_an_unrelated_store(self):
+        """#64: `punk import` reaches the same join: a bundle from a store with another history keeps
+        what only this store had and shows a differing memory as a conflict; a bundle that is not a
+        punk store is refused and changes nothing."""
+        (self.a_app / "AGENTS.md").write_text("- agents from a\n")
+        self.a.save()
+        bundle = self.tmp / "a.bundle"
+        self.a.export_bundle(bundle)
+        c = Store(self.tmp / "c-store")
+        c.init(machine="c", track_global=False)
+        c_app = self.project("c/web")
+        (c_app / "CLAUDE.md").write_text("- from c\n")
+        other = self.project("c/other", remote="git@github.com:me/other.git")
+        (other / "CLAUDE.md").write_text("- other from c\n")
+        c.track(c_app)
+        other_id = c.track(other)
+        c.save()
+        before = c.git("rev-parse", "HEAD").stdout.strip()
+        a_head = self.a.git("rev-parse", "HEAD").stdout.strip()
+        acts = c.import_bundle(bundle)
+        self.assertTrue(any("joined" in n for n in c.notices))
+        joined = c.git("log", "-1", "--grep=^join", "--format=%P").stdout.split()
+        self.assertEqual(joined, [a_head])  # linear: the join commit sits on the bundle's head
+        self.assertIn(("conflict", "CLAUDE.md"), [(x.kind, x.rel) for x in acts])
+        self.assertEqual((c_app / "CLAUDE.md").read_text(), "- from c\n")
+        self.assertEqual((c_app / "AGENTS.md").read_text(), "- agents from a\n")
+        self.assertTrue((c.records / other_id / "CLAUDE.md").is_file())
+        backups = c.git("for-each-ref", "--format=%(objectname)", "refs/punk/before-join/").stdout.split()
+        self.assertEqual(backups, [before])
+
+        work = self.tmp / "not-a-store"
+        work.mkdir()
+        git("init", "-q", cwd=work)
+        (work / "README.md").write_text("hello\n")
+        git("add", "-A", cwd=work)
+        git("commit", "-qm", "x", cwd=work)
+        foreign = self.tmp / "foreign.bundle"
+        git("bundle", "create", "-q", str(foreign), "HEAD", "--all", cwd=work)
+        head = c.git("rev-parse", "HEAD").stdout
+        with self.assertRaises(PunkError) as e:
+            c.import_bundle(foreign)
+        self.assertIn("not a punk store", str(e.exception))
+        self.assertEqual(c.git("rev-parse", "HEAD").stdout, head)
+        self.assertEqual(c.git("for-each-ref", "--format=%(objectname)", "refs/punk/before-join/").stdout.split(),
+                         [before])  # no second backup for the refused bundle
+
     def test_a_store_started_separately_joins_the_remote(self):
         """#51: a store from its own `punk init` adopts the remote's history instead of never merging.
         What only one side has is kept; a file that differs is a conflict; nothing local is overwritten."""
@@ -2010,6 +2056,26 @@ class TestHooks(Base):
         return [(event, g.get("matcher"), h["args"][-1]) for event, groups in settings.get("hooks", {}).items()
                 for g in groups for h in g["hooks"] if "punk_records" in h.get("args", [])]
 
+    def test_install_keeps_non_ascii_text(self):
+        """#60: install-hooks rewrote settings.json with every non-ASCII character escaped."""
+        self.settings.parent.mkdir(parents=True)
+        note = "Caf\u00e9 in Jakarta \u2713 \u65e5\u672c"
+        self.settings.write_bytes(json.dumps({"env": {"NOTE": note}}, indent=2, ensure_ascii=False).encode())
+        self.assertEqual(self.cli("install-hooks")[0], 0)
+        text = self.settings.read_bytes().decode("utf-8")
+        self.assertIn(note, text)
+        self.assertNotIn("\\u00e9", text)
+        self.assertEqual(self.cli("install-hooks", "--uninstall")[0], 0)
+        self.assertIn(note, self.settings.read_bytes().decode("utf-8"))
+
+    def test_install_survives_a_lone_surrogate(self):
+        """Valid JSON can hold an unpaired \\ud800, which UTF-8 cannot encode: keep it escaped."""
+        self.settings.parent.mkdir(parents=True)
+        self.settings.write_bytes(b'{"env": {"X": "\\ud800", "NOTE": "caf\xc3\xa9"}}')
+        self.assertEqual(self.cli("install-hooks")[0], 0)
+        after = json.loads(self.settings.read_bytes().decode("utf-8"))
+        self.assertEqual(after["env"], {"X": "\ud800", "NOTE": "caf\u00e9"})
+
     def test_install_merges_and_is_idempotent(self):
         self.settings.parent.mkdir(parents=True)
         mine = {"type": "command", "command": "echo hi"}
@@ -2735,6 +2801,38 @@ class TestEncryption(Base):
         two = head + b"-> X25519 aaa\nbody\n-> X25519 bbb\nbody\n-> 7Z-grease x\nbody\n--- mac\n\x00-> X25519 ccc"
         self.assertEqual(_readers(two), 2)  # grease is not a reader; nothing after the header counts
         self.assertEqual(_readers(b"not an age file -> X25519 aaa\n"), 0)
+
+    def test_a_store_started_separately_joins_an_encrypted_remote(self):
+        """#64: the #51 join through an encrypted remote. A store with its own history that is pointed
+        at an encrypted remote keeps what only it had, shows a differing memory as a conflict, never
+        overwrites a local file, and keeps its old history under refs/punk/before-join/."""
+        a, pa = self.machine("a")
+        (pa / "CLAUDE.md").write_text("- from a\n")
+        (pa / "AGENTS.md").write_text("- agents from a\n")
+        sid = a.track(pa)
+        self.crypt(a).setup(str(self.remote))
+        a.sync()
+        c, pc = self.machine("c")  # its own `punk init`, same copied key
+        (pc / "CLAUDE.md").write_text("- from c\n")
+        other = self.project("c/other", remote="git@github.com:me/other.git")
+        (other / "CLAUDE.md").write_text("- other from c\n")
+        self.assertEqual(c.track(pc), sid)
+        other_id = c.track(other)
+        c.save()
+        before = c.git("rev-parse", "HEAD").stdout.strip()
+        a_head = a.git("rev-parse", "HEAD").stdout.strip()
+        self.crypt(c).setup(str(self.remote))
+        acts = c.sync()
+        self.assertTrue(any("joined" in n for n in c.notices))
+        joined = c.git("log", "-1", "--grep=^join", "--format=%P").stdout.split()
+        self.assertEqual(joined, [a_head])  # one commit on top of the remote's history: linear
+        self.assertIn(("conflict", "CLAUDE.md"), [(x.kind, x.rel) for x in acts])
+        self.assertEqual((pc / "CLAUDE.md").read_text(), "- from c\n")  # never overwritten
+        self.assertEqual((pc / "AGENTS.md").read_text(), "- agents from a\n")  # the remote's, restored
+        backups = c.git("for-each-ref", "--format=%(objectname)", "refs/punk/before-join/").stdout.split()
+        self.assertEqual(backups, [before])
+        a.sync()
+        self.assertTrue((a.records / other_id / "CLAUDE.md").is_file())  # only c had it: now shared
 
     def test_tampered_remote_leaves_the_store_alone(self):
         a, pa = self.machine("a")
