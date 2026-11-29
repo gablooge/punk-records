@@ -114,6 +114,9 @@ class TestSecrets(unittest.TestCase):
             "MONGO_SECRET=mongodb+srv://u:S3cretPw9@c.x.net/?retryWrites=true&w=majority",
             "PG_PASSWORD=postgresql://u:S3cretPw9@[::1]:5432/db",
             "DB_PASSWORD=postgres://u:S3cretPw9@h1:5432,h2:5432/db",
+            # an unencoded @ in the password, and a percent-encoded first character (review round 5)
+            "DB_PASSWORD=postgres://app:p@ssw0rd99@db:5432/app",
+            "DB_PASSWORD=postgres://u:%40S3cretPw9@h/db",
         ]
         for text in secret:
             self.assertEqual([h.kind for h in secrets.scan(text)], ["env-secret"], text)
@@ -162,6 +165,8 @@ class TestSecrets(unittest.TestCase):
             "SECRET_STORE=vault://kv/app2/db",
             "db_password: postgres://user:password@localhost:5432/db?sslmode=disable",
             "DB_PASSWORD=postgres://app:${DB_PASS}@db:5432/app",
+            "DB_PASSWORD=postgres://u:%(pw)s@h/db",
+            "secret_link: https://x.io/a:S3cretPw9@c",
             "secretKeyRef: abc-key-2",
             "secret_ref: vault/kv/app2",
         ]

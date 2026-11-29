@@ -51,7 +51,10 @@ def _secret_key(key: str) -> bool:
         return False
     return any(w in _SECRET_WORDS for w in words) or any(p in _SECRET_PAIRS for p in zip(words, words[1:]))
 _LITERALS = {"true", "false", "null", "none", "undefined"}
-_URL_CREDENTIALS = re.compile(r"://[^/\s@]*:(?P<pw>[^/\s@]+)@")  # redis://:pw@host, mysql://user:pw@host
+# redis://:pw@host, mysql://user:pw@host. Like urlsplit, the password runs to the last @ before the
+# host, so p@ssw0rd99 in postgres://app:p@ssw0rd99@db/app is read whole.
+_URL_CREDENTIALS = re.compile(r"://[^/\s@]*:(?P<pw>[^/\s]+)@[^/\s@]*(?=[/?#\s]|$)")
+_TEMPLATE = re.compile(r"%\(\w+\)s|%\w+%")  # %(pw)s, %PASSWORD%
 # Code rather than a value: a call, an index, a statement end, or a dotted name (os.environ, page.token).
 _CODE = re.compile(r"[()\[\]{};,`=]|^[A-Za-z_]\w*(?:\.\w+)+$")
 
@@ -113,7 +116,7 @@ def scan(text: str) -> list[Hit]:
             if not cred:
                 continue  # a URL or a vault reference (op://, vault://)
             pw = cred.group("pw")
-            if pw[0] in "$<{%" or _placeholder(pw) or not _looks_real(pw):
+            if pw[0] in "$<{" or _TEMPLATE.fullmatch(pw) or _placeholder(pw) or not _looks_real(pw):
                 continue  # postgres://app:${DB_PASS}@db, postgres://user:password@localhost
         else:
             rest = text[m.end("value"): (text.find("\n", m.end("value")) + 1 or len(text) + 1) - 1].strip()

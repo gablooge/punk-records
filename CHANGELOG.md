@@ -10,7 +10,9 @@
   `token_count`, `tokenUrl` and `secret_ref` are not secrets. INI-style lines with spaces around `=`
   (`.pypirc`, `.my.cnf`) are caught. References (`$VAR`, `${VAR}`, `op://...`), code (`os.environ[...]`,
   `token = token_v2`, `{ token: authToken }`), Markdown list prose, placeholders and test fixtures without
-  a digit are not flagged. On one real store of 458 files it flags nothing (#62)
+  a digit are not flagged. A URL (a database DSN, `redis://...`) is judged by its password alone: a
+  real-looking one is flagged, `user:password@` and `${VAR}` are not. On one real store of 458 files it
+  flags nothing (#62)
 - `restore --prune` no longer deletes a local file that stopped being a memory (excluded, or a dotfile
   in a skill folder); it stops tracking it instead
 
