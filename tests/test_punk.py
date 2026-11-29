@@ -805,6 +805,37 @@ class TestSync(Base):
         self.assertEqual(sorted(found.duplicate_links), ["Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig"])
 
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_the_duplicate_is_the_link_that_duplicates(self):
+        """#63, review round 3: in a dotfiles ~/.claude whose agents folder links to the real Xcode
+        folder, only that agents link is the duplicate, not all of ~/.claude; and a link to a folder
+        that does not exist yet is compared by where it points."""
+        home = Path(os.environ["HOME"])
+        xc = home / "Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig"
+        (home / "dot/claude/skills/s").mkdir(parents=True)
+        (home / "dot/claude/CLAUDE.md").write_text("- mine\n")
+        (home / "dot/claude/skills/s/SKILL.md").write_text("# s\n")
+        (home / ".claude").symlink_to(home / "dot/claude", target_is_directory=True)
+        (xc / "agents").mkdir(parents=True)
+        (xc / "agents/a.md").write_text("- a\n")
+        (home / "dot/claude/agents").symlink_to(xc / "agents", target_is_directory=True)
+        found = scan(home, "global")
+        self.assertEqual(sorted(found.duplicate_links), [".claude/agents"])
+        self.assertEqual(sorted(found.files), [".claude/CLAUDE.md", ".claude/skills/s/SKILL.md",
+                                               "Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig/agents/a.md"])
+        # links to folders not created yet: compared by the path they point to
+        shutil.rmtree(home / "dot")
+        os.unlink(home / ".claude")
+        shutil.rmtree(xc)
+        xc.parent.mkdir(parents=True, exist_ok=True)
+        xc.symlink_to(home / ".claude", target_is_directory=True)  # ~/.claude does not exist yet
+        self.assertEqual(sorted(scan(home, "global").duplicate_links), [str(xc.relative_to(home))])
+        xc.unlink()
+        (home / ".claude").mkdir()
+        (xc).mkdir()
+        (xc / "agents").symlink_to(home / ".claude/agents", target_is_directory=True)  # agents/ not there yet
+        self.assertEqual(sorted(scan(home, "global").duplicate_links), [str((xc / "agents").relative_to(home))])
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_a_linked_folder_leaves_another_machines_real_folder_alone(self):
         """#63, review: A has Xcode's agents folder as a link to ~/.claude/agents, B has it as a real
         folder. A must not delete B's records, write B's files through its link into ~/.claude, or

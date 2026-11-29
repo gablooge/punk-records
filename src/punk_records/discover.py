@@ -315,16 +315,17 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
             target = root / prefix if prefix else root
             if prefix == pat:
                 literals.append(target)
-            elif target.is_dir() and target != root:
+            elif target != root:
                 roots.add(target)
         # Decided from the folders, before any file is read, so a first restore into an empty
-        # ~/.claude already knows Xcode's folder linked to it is a duplicate (#63).
-        folders = roots | {t.parent for t in literals if t.parent != root and t.parent.is_dir()}
+        # ~/.claude already knows Xcode's folder linked to it is a duplicate (#63). Folders not
+        # there yet count too: a link to one would otherwise be written through on a first restore.
+        folders = roots | {t.parent for t in literals if t.parent != root}
         duplicates: set[str] = set()
-        seen: set[tuple[int, int]] = set()
+        seen: set[tuple] = set()
         for d in sorted(folders, key=lambda d: (_link_count(root, d), d)):  # a real path wins over a link
             key = _identity(d)
-            link = _first_link(root, d.relative_to(root).as_posix() + "/x")
+            link = _last_link(root, d)
             if key in seen and link:
                 duplicates.add(link)
             seen.add(key)
@@ -332,7 +333,7 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
             if os.path.lexists(t) and not under(t.relative_to(root).as_posix(), duplicates):
                 consider(t)
         for r in sorted(roots):
-            if not under(r.relative_to(root).as_posix(), duplicates):
+            if r.is_dir() and not under(r.relative_to(root).as_posix(), duplicates):
                 walk(r)
         for link in duplicates:
             warnings.add((link, _duplicate_note(root, link)))
@@ -341,20 +342,26 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
     return Scan(sorted(found), dict(sorted(links.items())), sorted(warnings), dict(sorted(followed.items())))
 
 
-def _first_link(root: Path, rel: str) -> str | None:
-    """The first folder on the way to `rel` that is a symlink, as a relative path (None if none)."""
-    path = root
-    for part in PurePosixPath(rel).parts[:-1]:
-        path = path / part
-        if path.is_symlink():
-            return path.relative_to(root).as_posix()
-    return None
+def _last_link(root: Path, path: Path) -> str | None:
+    """The last symlink on the way to `path` (itself included), relative to `root`; None if none.
+    That is the link that makes `path` another spelling of a folder, not a link further up that
+    holds other memories too."""
+    last, here = None, root
+    for part in path.relative_to(root).parts:
+        here = here / part
+        if here.is_symlink():
+            last = here
+    return last.relative_to(root).as_posix() if last else None
 
 
-def _identity(path: Path) -> tuple[int, int]:
-    """The same folder however it is spelled or linked to (case-insensitive file systems too)."""
-    st = path.stat()
-    return st.st_dev, st.st_ino
+def _identity(path: Path) -> tuple:
+    """The same folder however it is spelled or linked to (case-insensitive file systems too).
+    A folder not there yet is known by the path it would be at, links followed."""
+    try:
+        st = path.stat()
+    except OSError:
+        return ("path", os.path.realpath(path))
+    return ("id", st.st_dev, st.st_ino)
 
 
 def _link_count(root: Path, path: Path) -> int:
