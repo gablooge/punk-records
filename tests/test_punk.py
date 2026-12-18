@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -2768,6 +2769,131 @@ class TestEncryption(Base):
         r = subprocess.run(["git", "--git-dir", str(self.remote), "ls-tree", "-r", "--name-only", "main"],
                            capture_output=True, text=True)
         return r.stdout.split()
+
+    def test_git_maintenance_never_runs_behind_a_sync(self):
+        """#74: git starts `maintenance run --auto --detach` after a fetch or commit; its `repack -d`
+        deletes loose objects and their folders, and is thought to have overlapped punk's rebase onto
+        the remote ("unable to create temporary file"). Now punk's commands never start it, and sync
+        runs it once, in the foreground, after the push."""
+        trace = self.tmp / "trace"
+        trace.mkdir()
+        a, pa = self.machine("a")
+        (pa / "CLAUDE.md").write_text("base\n")
+        a.track(pa)
+        self.crypt(a).setup(str(self.remote))
+        a.sync()
+        b, pb = self.machine("b", join=True)
+        b.track(pb)
+        b.sync()
+        (pa / "CLAUDE.md").write_text("base\n- from A\n")
+        (pb / "CLAUDE.md").write_text("base\n- from B\n")
+        a.sync()
+        with unittest.mock.patch.dict(os.environ, {"GIT_TRACE2_EVENT": str(trace)}):
+            b.sync()  # fetches, rebases onto A's change, pushes
+        started = {}
+        for f in trace.iterdir():
+            for line in f.read_text(errors="replace").splitlines():
+                event = json.loads(line)
+                if event.get("event") == "start":
+                    started[event["sid"]] = (event["time"], event["argv"])
+        # the remote's own maintenance (under receive-pack) runs in the remote, not in the store
+        ours = sorted(v for sid, v in started.items()
+                      if not any("receive-pack" in x for x in started.get(sid.rpartition("/")[0], ("", ""))[1]))
+        def first(word):
+            return next(t for t, argv in ours if word in argv)
+        maintenance = [(t, argv) for t, argv in ours if "maintenance" in argv or ("gc" in argv and "--auto" in argv)]
+        self.assertTrue(maintenance, "no maintenance run seen")
+        self.assertEqual([argv for _, argv in maintenance if "--detach" in argv], [])
+        self.assertTrue(all("--auto" in argv for _, argv in maintenance), maintenance)  # only when due
+        self.assertTrue(all(t > first("push") > first("rebase") for t, _ in maintenance), maintenance)
+        self.assertIn("- from A", (pb / "CLAUDE.md").read_text())
+
+    def test_the_session_end_hook_maintains_the_store_after_its_push(self):
+        """#74, review round 2: the hooks call save and exchange, not sync; with git's automatic
+        maintenance off, the end hook must run it itself, after the push, even when the push fails."""
+        from punk_records import hooks
+        trace = self.tmp / "trace"
+        trace.mkdir()
+        a, pa = self.machine("a")
+        (pa / "CLAUDE.md").write_text("base\n")
+        a.track(pa)
+        self.crypt(a).setup(str(self.remote))
+        with unittest.mock.patch.dict(os.environ, {"GIT_TRACE2_EVENT": str(trace)}):
+            (pa / "CLAUDE.md").write_text("base\n- more\n")
+            hooks.session(a, "end", pa)
+        by_sid = {e["sid"]: (e["time"], e["argv"]) for f in trace.iterdir()
+                  for e in map(json.loads, f.read_text(errors="replace").splitlines())
+                  if e.get("event") == "start"}
+        # the remote's own maintenance (under receive-pack) runs in the remote, not in the store
+        started = sorted(v for sid, v in by_sid.items()
+                         if not any("receive-pack" in x for x in by_sid.get(sid.rpartition("/")[0], ("", ()))[1]))
+        push = next(t for t, argv in started if "push" in argv)
+        runs = [(t, argv) for t, argv in started if "maintenance" in argv]
+        self.assertEqual(len(runs), 2, runs)  # the store, and the encrypted transport repository
+        self.assertTrue(all(t > push and "--auto" in argv and "--detach" not in argv for t, argv in runs), runs)
+        # the push fails (no remote any more): the store is still maintained
+        self.remote.rename(self.tmp / "remote-gone")  # git's objects are read-only: no rmtree on Windows
+        (pa / "CLAUDE.md").write_text("base\n- more\n- again\n")
+        with unittest.mock.patch.object(Store, "_maintain") as maintain:
+            out = hooks.session(a, "end", pa)
+        self.assertTrue(any("could not sync" in n for n in out.notes), out.notes)
+        maintain.assert_called_once_with(wait=False)
+        with unittest.mock.patch.object(Store, "_maintain") as maintain:
+            with self.assertRaises(PunkError):
+                a.sync()
+        maintain.assert_called_once_with()  # a sync that fails is maintained too
+
+    @unittest.skipIf(os.name == "nt", "the lock holder below uses fcntl")
+    def test_the_session_end_hook_skips_maintenance_when_the_store_is_busy(self):
+        """#74, review round 3: another punk process taking the store right after the push must not
+        make the hook wait for the lock or report a pushed session end as failed."""
+        from punk_records import hooks
+        a, pa = self.machine("a")
+        (pa / "CLAUDE.md").write_text("base\n")
+        a.track(pa)
+        self.crypt(a).setup(str(self.remote))
+        holder = []
+        real_exchange = Store.exchange
+
+        def exchange(store, *args, **kwargs):
+            result = real_exchange(store, *args, **kwargs)
+            ready = self.tmp / "held"
+            holder.append(subprocess.Popen([sys.executable, "-c", (
+                "import fcntl, os, sys, time\n"
+                f"fd = os.open({str(store.root / '.git' / 'punk.lock')!r}, os.O_RDWR | os.O_CREAT)\n"
+                "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+                f"open({str(ready)!r}, 'w').close()\n"
+                "time.sleep(30)\n")]))
+            deadline = time.monotonic() + 15
+            while not ready.exists():
+                if holder[-1].poll() is not None or time.monotonic() > deadline:
+                    raise AssertionError("the lock holder did not start")
+                time.sleep(0.05)
+            return result
+
+        (pa / "CLAUDE.md").write_text("base\n- more\n")
+        git_calls = []
+        real_git = Store.git
+
+        def git(store, *args, **kwargs):
+            git_calls.append(args)
+            return real_git(store, *args, **kwargs)
+
+        try:
+            with unittest.mock.patch.object(Store, "exchange", exchange), \
+                    unittest.mock.patch.object(Store, "git", git), \
+                    unittest.mock.patch.dict(os.environ, {"PUNK_LOCK_TIMEOUT": "20"}):
+                started = time.monotonic()
+                out = hooks.session(a, "end", pa)
+                took = time.monotonic() - started
+        finally:
+            for p in holder:
+                p.kill()
+                p.wait()
+        self.assertFalse(out.failed, out.notes)
+        self.assertEqual([n for n in out.notes if "failed" in n or "another punk" in n], [])
+        self.assertLess(took, 10)
+        self.assertNotIn("maintenance", [x for call in git_calls for x in call])
 
     def test_a_relative_home_works_with_an_encrypted_remote(self):
         """#61: `punk --home <relative> sync` doubled the store path in git commands (sE/sE/.git/...)."""

@@ -121,6 +121,14 @@ def locked_store(method):
 # Git for Windows defaults to core.autocrlf=true; the store must never convert line endings.
 GIT_STORE_CONFIG = ("core.autocrlf", "false")
 
+# After a fetch or commit, git starts `git maintenance run --auto` detached. Its repack deletes loose
+# objects and their folders, and is thought to have overlapped punk's next command (a rebase onto the
+# remote writing merged objects), failing with "unable to create temporary file" (#74). So punk's own
+# commands never start it; `sync` and the session-end hook run it once, in the foreground, after the
+# push (`_maintain`), holding the store lock.
+# gc.autoDetach covers gits older than `git maintenance`, which run `gc --auto` after a command.
+GIT_NO_AUTO_MAINTENANCE = ("-c", "maintenance.auto=false", "-c", "gc.autoDetach=false")
+
 STORE_README = """\
 # Punk Records
 
@@ -354,10 +362,10 @@ class Store:
         self.agent = validate_agent(agent) if agent else None
 
     @contextmanager
-    def lock(self):
+    def lock(self, timeout: float | None = None):
         """Hold `.git/punk.lock` so only one punk process writes the store at a time (agents run from
         cron, hooks and the MCP server can overlap). Re-entrant: `sync` takes it and calls `save`.
-        Waits up to PUNK_LOCK_TIMEOUT seconds (default 60), then raises PunkError. The OS releases
+        Waits up to `timeout`, else PUNK_LOCK_TIMEOUT seconds (default 60), then raises PunkError. The OS releases
         the lock if the process dies, so a crash never leaves the store locked."""
         if self._lock_depth or not (self.root / ".git").is_dir():
             self._lock_depth += 1
@@ -366,10 +374,11 @@ class Store:
             finally:
                 self._lock_depth -= 1
             return
-        try:
-            timeout = float(os.environ.get("PUNK_LOCK_TIMEOUT", LOCK_TIMEOUT))
-        except ValueError:
-            timeout = LOCK_TIMEOUT
+        if timeout is None:
+            try:
+                timeout = float(os.environ.get("PUNK_LOCK_TIMEOUT", LOCK_TIMEOUT))
+            except ValueError:
+                timeout = LOCK_TIMEOUT
         fd = os.open(self.root / ".git" / LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o600)
         try:
             deadline = time.monotonic() + timeout
@@ -441,7 +450,7 @@ class Store:
                 f"`punk git commit -m \"remove planted link\"` and sync again.")
 
     def git(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-        r = _git_run(["-C", str(self.root), *args])
+        r = _git_run([*GIT_NO_AUTO_MAINTENANCE, "-C", str(self.root), *args])
         if check and r.returncode != 0:
             raise PunkError(f"git {' '.join(args)} failed:\n{(r.stderr or r.stdout).strip()}")
         return r
@@ -1093,14 +1102,29 @@ class Store:
             self.exchange()
         except PushWithheld as e:  # pulled and merged; only the push waits, so restore all the same
             held = e
+        except PunkError:  # saved and committed here all the same, so keep the store in shape (#74)
+            self._maintain()
+            raise
         from .team import Team
         for name, error in Team(self).update():  # read-only subscriptions; never block your own sync
             actions.append(Action("skipped", f"@{name}", note=f"could not update: {error}"))
         actions += self.restore(ids)
+        self._maintain()
         if held:
             held.actions = actions
             raise held
         return actions
+
+    def _maintain(self, wait: bool = True) -> None:
+        """git's housekeeping (repack, ...) when it is due, after the push, so it delays nothing that
+        matters and overlaps no other git command (#74). Git's failures are ignored, as its own are.
+        With wait=False, a store busy with another punk process raises PunkError at once."""
+        from .crypt import Crypt
+        with self.lock(timeout=None if wait else 0):
+            self.git("maintenance", "run", "--auto", "--quiet", check=False)
+            crypt = Crypt(self)
+            if crypt.enabled:
+                crypt.git("maintenance", "run", "--auto", "--quiet", check=False)
 
     def export_bundle(self, path: Path) -> Path:
         """Write the whole store into one file for sneakernet / air-gapped transfer."""
