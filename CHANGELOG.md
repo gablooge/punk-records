@@ -12,9 +12,11 @@ written, and a relative store path works with an encrypted remote.
   being stored twice and drifting apart on other machines. Nothing under such a link is saved, restored
   or deleted on that machine, so another machine with a real folder there keeps syncing it. A link that
   is the only way to its files (`~/.claude` linked into a dotfiles folder) is still followed. Copies a
-  store already holds under such a link stay there and are no longer updated from that machine; if no
-  machine has a real folder there, remove them with `punk git rm -r records/global/<path>`, commit with
-  `punk git commit`, then `punk sync` (#63)
+  store already holds under such a link stay there and are no longer updated from that machine. If no
+  machine uses that Xcode folder as its own (a machine without the link that synced on 0.8.0 has a copy
+  punk made, which is fine), remove them with `punk git rm -r records/global/<path>`, then `punk sync`.
+  On a machine that does use it, its unchanged files would then be reported stale, and
+  `restore --prune` would delete them (#63)
 - `punk install-hooks` keeps non-ASCII text in `~/.claude/settings.json` as written, instead of rewriting it as
   `\uXXXX` escapes (#60)
 - A relative `--home` or `PUNK_HOME` works with an encrypted remote: the store path was applied twice
