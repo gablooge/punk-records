@@ -6,6 +6,10 @@
   git start it in the background after each fetch or commit. A background repack is thought to have
   overlapped punk's rebase onto the remote, failing now and then with "unable to create temporary
   file" (seen with encrypted remotes on macOS). The session-end hook does the same after its push (#74)
+- `punk restore` (and so `punk sync`) no longer stops when a folder on a memory's path is a link to a
+  folder not on this machine (a drive not mounted, a folder not made yet, a symlink loop) or to one
+  outside the satellite. It used to fail with "File exists" or "refusing to write outside" before
+  restoring anything after it. Now it lists that folder once as skipped and restores the rest
 
 ## 0.8.1 - 2026-12-18
 

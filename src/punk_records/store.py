@@ -300,6 +300,27 @@ def _inside(root: Path, rel: str) -> bool:
     return parent == resolved_root or resolved_root in parent.parents
 
 
+def _linked_folder(root: Path, rel: str) -> tuple[str, str] | None:
+    """The folder on `rel`'s path that restore must not write through, with why: a link to a folder
+    not on this machine (a drive not mounted, a folder not made yet), or one that leaves `root`.
+    Writing would crash or be refused, so restore skips it instead. None if `rel` can be written."""
+    head, _, rest = rel.partition("/")
+    auto = head == AUTO_MEMORY and bool(rest)
+    base, sub = (auto_memory_dir(root), rest) if auto else (root, rel)
+    parts = PurePosixPath(sub).parts[:-1]
+    # auto memory's own folder too: it is outside `root`, and Claude Code may not have made it here
+    for i in range(0 if auto else 1, len(parts) + 1):
+        folder = base.joinpath(*parts[:i])
+        if folder.is_symlink():
+            link = "/".join(((head,) if auto else ()) + parts[:i])
+            if not folder.exists():  # also a loop: exists() is False for ELOOP
+                return link, f"a link to {os.readlink(folder)}, which is not on this machine; not restored"
+            resolved, inside = Path(os.path.realpath(folder)), Path(os.path.realpath(base))
+            if resolved != inside and inside not in resolved.parents:
+                return link, f"a link to {resolved}, outside {base}; not restored"
+    return None
+
+
 OUTSIDE = "<outside>"
 
 
@@ -919,10 +940,16 @@ class Store:
                         synced.pop(rel, None)
             actions.extend(self._restore_links(sid, root, kind, cfg, state, recfiles,
                                                force=force, prune=prune, dry_run=dry_run, dup=dup))
-            stored_links = self._links(sid)
+            stored_links, skipped = self._links(sid), set()
             for rel in recfiles:
                 if not is_memory_path(rel, kind, cfg):
                     actions.append(Action("blocked", sid, rel, "not a memory path; refusing to write it"))
+                    continue
+                linked = _linked_folder(root, rel)
+                if linked:  # writing through it would crash or leave the satellite
+                    if linked[0] not in skipped:
+                        skipped.add(linked[0])
+                        actions.append(Action("skipped", sid, *linked))
                     continue
                 rdata = (self.records / sid / rel).read_bytes()
                 rec = sha(rdata)
