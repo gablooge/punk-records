@@ -2806,6 +2806,38 @@ class TestEncryption(Base):
         self.assertTrue(all(t > first("push") > first("rebase") for t, _ in maintenance), maintenance)
         self.assertIn("- from A", (pb / "CLAUDE.md").read_text())
 
+    def test_the_session_end_hook_maintains_the_store_after_its_push(self):
+        """#74, review round 2: the hooks call save and exchange, not sync; with git's automatic
+        maintenance off, the end hook must run it itself, after the push, even when the push fails."""
+        from punk_records import hooks
+        trace = self.tmp / "trace"
+        trace.mkdir()
+        a, pa = self.machine("a")
+        (pa / "CLAUDE.md").write_text("base\n")
+        a.track(pa)
+        self.crypt(a).setup(str(self.remote))
+        with unittest.mock.patch.dict(os.environ, {"GIT_TRACE2_EVENT": str(trace)}):
+            (pa / "CLAUDE.md").write_text("base\n- more\n")
+            hooks.session(a, "end", pa)
+        started = sorted((e["time"], e["argv"]) for f in trace.iterdir()
+                         for e in map(json.loads, f.read_text(errors="replace").splitlines())
+                         if e.get("event") == "start")
+        push = next(t for t, argv in started if "push" in argv)
+        runs = [(t, argv) for t, argv in started if "maintenance" in argv and "--detach" not in argv]
+        self.assertEqual(len(runs), 2, runs)  # the store, and the encrypted transport repository
+        self.assertTrue(all(t > push for t, _ in runs), runs)
+        # the push fails (no remote any more): the store is still maintained
+        shutil.rmtree(self.remote)
+        (pa / "CLAUDE.md").write_text("base\n- more\n- again\n")
+        with unittest.mock.patch.object(Store, "_maintain") as maintain:
+            out = hooks.session(a, "end", pa)
+        self.assertTrue(any("could not sync" in n for n in out.notes), out.notes)
+        maintain.assert_called_once_with()
+        with unittest.mock.patch.object(Store, "_maintain") as maintain:
+            with self.assertRaises(PunkError):
+                a.sync()
+        maintain.assert_called_once_with()  # a sync that fails is maintained too
+
     def test_a_relative_home_works_with_an_encrypted_remote(self):
         """#61: `punk --home <relative> sync` doubled the store path in git commands (sE/sE/.git/...)."""
         cwd = os.getcwd()

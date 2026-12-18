@@ -5,8 +5,7 @@
 - `punk sync` runs git's housekeeping (repack and the like) once, after the push, instead of letting
   git start it in the background after each fetch or commit. A background repack is thought to have
   overlapped punk's rebase onto the remote, failing now and then with "unable to create temporary
-  file" (seen with encrypted remotes on macOS); it could also have delayed the push in the session-end
-  hook on a large store (#74)
+  file" (seen with encrypted remotes on macOS). The session-end hook does the same after its push (#74)
 
 ## 0.8.1 - 2026-12-18
 

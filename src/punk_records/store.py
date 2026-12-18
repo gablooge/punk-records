@@ -1100,6 +1100,9 @@ class Store:
             self.exchange()
         except PushWithheld as e:  # pulled and merged; only the push waits, so restore all the same
             held = e
+        except PunkError:  # saved and committed here all the same, so keep the store in shape (#74)
+            self._maintain()
+            raise
         from .team import Team
         for name, error in Team(self).update():  # read-only subscriptions; never block your own sync
             actions.append(Action("skipped", f"@{name}", note=f"could not update: {error}"))
@@ -1110,6 +1113,7 @@ class Store:
             raise held
         return actions
 
+    @locked
     def _maintain(self) -> None:
         """git's housekeeping (repack, ...) when it is due, after the push, so it delays nothing that
         matters and overlaps no other git command (#74). Failures are ignored, as git's own are."""
