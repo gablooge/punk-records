@@ -2769,6 +2769,38 @@ class TestEncryption(Base):
                            capture_output=True, text=True)
         return r.stdout.split()
 
+    def test_git_maintenance_never_runs_behind_a_sync(self):
+        """#74: git starts `maintenance run --auto --detach` after a fetch; its `repack -d` deleted loose
+        objects and their folders while punk's rebase was writing merged ones ("unable to create
+        temporary file"). Maintenance still runs, but before the next git command, not beside it."""
+        trace = self.tmp / "trace"
+        trace.mkdir()
+        a, pa = self.machine("a")
+        (pa / "CLAUDE.md").write_text("base\n")
+        a.track(pa)
+        self.crypt(a).setup(str(self.remote))
+        a.sync()
+        b, pb = self.machine("b", join=True)
+        b.track(pb)
+        b.sync()
+        (pa / "CLAUDE.md").write_text("base\n- from A\n")
+        (pb / "CLAUDE.md").write_text("base\n- from B\n")
+        with unittest.mock.patch.dict(os.environ, {"GIT_TRACE2_EVENT": str(trace)}):
+            a.sync()
+            b.sync()  # fetches, then rebases onto A's change
+        started = {}
+        for f in trace.iterdir():
+            for line in f.read_text(errors="replace").splitlines():
+                event = json.loads(line)
+                if event.get("event") == "start":
+                    started[event["sid"]] = event["argv"]
+        # the remote's own maintenance (under receive-pack) runs in the remote, not in the store
+        runs = [argv for sid, argv in started.items() if "maintenance" in argv
+                and not any("receive-pack" in x for x in started.get(sid.rpartition("/")[0], []))]
+        self.assertTrue(runs, "no automatic maintenance seen; the check below would prove nothing")
+        self.assertEqual([r for r in runs if "--detach" in r], [])
+        self.assertIn("- from A", (pb / "CLAUDE.md").read_text())
+
     def test_a_relative_home_works_with_an_encrypted_remote(self):
         """#61: `punk --home <relative> sync` doubled the store path in git commands (sE/sE/.git/...)."""
         cwd = os.getcwd()

@@ -121,6 +121,12 @@ def locked_store(method):
 # Git for Windows defaults to core.autocrlf=true; the store must never convert line endings.
 GIT_STORE_CONFIG = ("core.autocrlf", "false")
 
+# After a fetch, commit or merge, git starts `git maintenance run --auto` detached; its repack deletes
+# loose objects and their folders while punk's next command (a rebase onto the remote) writes new
+# ones, which then fails with "unable to create temporary file" (#74). Maintenance still runs, but
+# before git returns, so it never overlaps a later command.
+GIT_NO_DETACH = ("-c", "maintenance.autoDetach=false", "-c", "gc.autoDetach=false")
+
 STORE_README = """\
 # Punk Records
 
@@ -441,7 +447,7 @@ class Store:
                 f"`punk git commit -m \"remove planted link\"` and sync again.")
 
     def git(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-        r = _git_run(["-C", str(self.root), *args])
+        r = _git_run([*GIT_NO_DETACH, "-C", str(self.root), *args])
         if check and r.returncode != 0:
             raise PunkError(f"git {' '.join(args)} failed:\n{(r.stderr or r.stdout).strip()}")
         return r

@@ -32,7 +32,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from .store import NeedsAttention, PunkError, Store, locked_store
+from .store import GIT_NO_DETACH, NeedsAttention, PunkError, Store, locked_store
 
 BUNDLE = "punk-records.bundle.age"
 KEYS = "punk-records.recipients"  # the public keys BUNDLE is encrypted to, one per line
@@ -86,7 +86,7 @@ class Crypt:
         return (self.dir / "HEAD").is_file()
 
     def git(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-        r = _run(["git", "--git-dir", str(self.dir), *args])
+        r = _run(["git", *GIT_NO_DETACH, "--git-dir", str(self.dir), *args])
         if check and r.returncode != 0:
             raise PunkError(f"git {' '.join(args)} (encrypted remote) failed:\n{_err(r)}")
         return r

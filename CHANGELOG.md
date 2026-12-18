@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `punk sync` no longer lets git's automatic maintenance run in the background. After a fetch, git
+  started a detached `git maintenance run --auto`, whose repack could delete loose objects while
+  punk's rebase onto the remote was writing new ones, failing now and then with "unable to create
+  temporary file" (seen with encrypted remotes on macOS). Maintenance still runs, but finishes before
+  punk's next git command (#74)
+
 ## 0.8.1 - 2026-12-18
 
 Bug fixes: a linked Xcode folder is no longer synced twice, `install-hooks` keeps non-ASCII settings as
