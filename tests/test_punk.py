@@ -2828,7 +2828,7 @@ class TestEncryption(Base):
         self.assertEqual(len(runs), 2, runs)  # the store, and the encrypted transport repository
         self.assertTrue(all(t > push for t, _ in runs), runs)
         # the push fails (no remote any more): the store is still maintained
-        shutil.rmtree(self.remote)
+        self.remote.rename(self.tmp / "remote-gone")  # git's objects are read-only: no rmtree on Windows
         (pa / "CLAUDE.md").write_text("base\n- more\n- again\n")
         with unittest.mock.patch.object(Store, "_maintain") as maintain:
             out = hooks.session(a, "end", pa)
@@ -2860,7 +2860,10 @@ class TestEncryption(Base):
                 "fcntl.flock(fd, fcntl.LOCK_EX)\n"
                 f"open({str(ready)!r}, 'w').close()\n"
                 "time.sleep(30)\n")]))
+            deadline = time.monotonic() + 15
             while not ready.exists():
+                if holder[-1].poll() is not None or time.monotonic() > deadline:
+                    raise AssertionError("the lock holder did not start")
                 time.sleep(0.05)
             return result
 
