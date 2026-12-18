@@ -121,11 +121,12 @@ def locked_store(method):
 # Git for Windows defaults to core.autocrlf=true; the store must never convert line endings.
 GIT_STORE_CONFIG = ("core.autocrlf", "false")
 
-# After a fetch, commit or merge, git starts `git maintenance run --auto` detached; its repack deletes
-# loose objects and their folders while punk's next command (a rebase onto the remote) writes new
-# ones, which then fails with "unable to create temporary file" (#74). Maintenance still runs, but
-# before git returns, so it never overlaps a later command.
-GIT_NO_DETACH = ("-c", "maintenance.autoDetach=false", "-c", "gc.autoDetach=false")
+# After a fetch or commit, git starts `git maintenance run --auto` detached. Its repack deletes loose
+# objects and their folders, and is thought to have overlapped punk's next command (a rebase onto the
+# remote writing merged objects), failing with "unable to create temporary file" (#74). So punk's own
+# commands never start it; `sync` runs it once, in the foreground, after the push (`_maintain`).
+# gc.autoDetach covers gits older than `git maintenance`, which run `gc --auto` after a command.
+GIT_NO_AUTO_MAINTENANCE = ("-c", "maintenance.auto=false", "-c", "gc.autoDetach=false")
 
 STORE_README = """\
 # Punk Records
@@ -447,7 +448,7 @@ class Store:
                 f"`punk git commit -m \"remove planted link\"` and sync again.")
 
     def git(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-        r = _git_run([*GIT_NO_DETACH, "-C", str(self.root), *args])
+        r = _git_run([*GIT_NO_AUTO_MAINTENANCE, "-C", str(self.root), *args])
         if check and r.returncode != 0:
             raise PunkError(f"git {' '.join(args)} failed:\n{(r.stderr or r.stdout).strip()}")
         return r
@@ -1103,10 +1104,20 @@ class Store:
         for name, error in Team(self).update():  # read-only subscriptions; never block your own sync
             actions.append(Action("skipped", f"@{name}", note=f"could not update: {error}"))
         actions += self.restore(ids)
+        self._maintain()
         if held:
             held.actions = actions
             raise held
         return actions
+
+    def _maintain(self) -> None:
+        """git's housekeeping (repack, ...) when it is due, after the push, so it delays nothing that
+        matters and overlaps no other git command (#74). Failures are ignored, as git's own are."""
+        from .crypt import Crypt
+        self.git("maintenance", "run", "--auto", "--quiet", check=False)
+        crypt = Crypt(self)
+        if crypt.enabled:
+            crypt.git("maintenance", "run", "--auto", "--quiet", check=False)
 
     def export_bundle(self, path: Path) -> Path:
         """Write the whole store into one file for sneakernet / air-gapped transfer."""

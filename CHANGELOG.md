@@ -2,11 +2,11 @@
 
 ## Unreleased
 
-- `punk sync` no longer lets git's automatic maintenance run in the background. After a fetch, git
-  started a detached `git maintenance run --auto`, whose repack could delete loose objects while
-  punk's rebase onto the remote was writing new ones, failing now and then with "unable to create
-  temporary file" (seen with encrypted remotes on macOS). Maintenance still runs, but finishes before
-  punk's next git command (#74)
+- `punk sync` runs git's housekeeping (repack and the like) once, after the push, instead of letting
+  git start it in the background after each fetch or commit. A background repack is thought to have
+  overlapped punk's rebase onto the remote, failing now and then with "unable to create temporary
+  file" (seen with encrypted remotes on macOS); it could also have delayed the push in the session-end
+  hook on a large store (#74)
 
 ## 0.8.1 - 2026-12-18
 

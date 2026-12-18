@@ -2770,9 +2770,10 @@ class TestEncryption(Base):
         return r.stdout.split()
 
     def test_git_maintenance_never_runs_behind_a_sync(self):
-        """#74: git starts `maintenance run --auto --detach` after a fetch; its `repack -d` deleted loose
-        objects and their folders while punk's rebase was writing merged ones ("unable to create
-        temporary file"). Maintenance still runs, but before the next git command, not beside it."""
+        """#74: git starts `maintenance run --auto --detach` after a fetch or commit; its `repack -d`
+        deletes loose objects and their folders, and is thought to have overlapped punk's rebase onto
+        the remote ("unable to create temporary file"). Now punk's commands never start it, and sync
+        runs it once, in the foreground, after the push."""
         trace = self.tmp / "trace"
         trace.mkdir()
         a, pa = self.machine("a")
@@ -2785,20 +2786,24 @@ class TestEncryption(Base):
         b.sync()
         (pa / "CLAUDE.md").write_text("base\n- from A\n")
         (pb / "CLAUDE.md").write_text("base\n- from B\n")
+        a.sync()
         with unittest.mock.patch.dict(os.environ, {"GIT_TRACE2_EVENT": str(trace)}):
-            a.sync()
-            b.sync()  # fetches, then rebases onto A's change
+            b.sync()  # fetches, rebases onto A's change, pushes
         started = {}
         for f in trace.iterdir():
             for line in f.read_text(errors="replace").splitlines():
                 event = json.loads(line)
                 if event.get("event") == "start":
-                    started[event["sid"]] = event["argv"]
+                    started[event["sid"]] = (event["time"], event["argv"])
         # the remote's own maintenance (under receive-pack) runs in the remote, not in the store
-        runs = [argv for sid, argv in started.items() if "maintenance" in argv
-                and not any("receive-pack" in x for x in started.get(sid.rpartition("/")[0], []))]
-        self.assertTrue(runs, "no automatic maintenance seen; the check below would prove nothing")
-        self.assertEqual([r for r in runs if "--detach" in r], [])
+        ours = sorted(v for sid, v in started.items()
+                      if not any("receive-pack" in x for x in started.get(sid.rpartition("/")[0], ("", ""))[1]))
+        def first(word):
+            return next(t for t, argv in ours if word in argv)
+        maintenance = [(t, argv) for t, argv in ours if "maintenance" in argv or ("gc" in argv and "--auto" in argv)]
+        self.assertTrue(maintenance, "no maintenance run seen")
+        self.assertEqual([argv for _, argv in maintenance if "--detach" in argv], [])
+        self.assertTrue(all(t > first("push") > first("rebase") for t, _ in maintenance), maintenance)
         self.assertIn("- from A", (pb / "CLAUDE.md").read_text())
 
     def test_a_relative_home_works_with_an_encrypted_remote(self):
