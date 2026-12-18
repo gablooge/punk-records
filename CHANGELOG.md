@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.8.1 - 2026-12-18
+
+Bug fixes: a linked Xcode folder is no longer synced twice, `install-hooks` keeps non-ASCII settings as
+written, and a relative store path works with an encrypted remote.
+
 - A global folder that links to another one punk syncs (Xcode's `ClaudeAgentConfig/agents` linked to
   `~/.claude/agents`, or the whole folder linked) is synced once, with a note, instead of every file
   being stored twice and drifting apart on other machines. Nothing under such a link is saved, restored
