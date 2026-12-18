@@ -27,7 +27,8 @@ def _report(actions, quiet_ok: str = "nothing to do") -> int:
         print(f"\n{len(bad)} file(s) need attention. Conflicts: see what differs with `punk diff`, then "
               f"use --force on save (local wins in the store) or restore (local gets the store copy, "
               f"with a .punk-bak backup). Secrets: edit them out, add `punk:allow` on the line, or use "
-              f"--redact.", file=sys.stderr)
+              f"--redact. A folder linked out of the satellite: point the link inside it, or replace "
+              f"it with a real folder; --force does not write through it.", file=sys.stderr)
         for c in (a for a in bad if a.kind == "conflict" and a.rel):
             print(f"  punk diff {c.sat} {c.rel}", file=sys.stderr)
         return 1

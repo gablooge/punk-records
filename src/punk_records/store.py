@@ -309,21 +309,24 @@ def _linked_folder(root: Path, rel: str) -> tuple[str, str, str] | None:
     auto = head == AUTO_MEMORY and bool(rest)
     base, sub = (auto_memory_dir(root), rest) if auto else (root, rel)
     parts = PurePosixPath(sub).parts[:-1]
-    # auto memory's own folder too: it is outside `root`, and Claude Code may not have made it here
-    for i in range(0 if auto else 1, len(parts) + 1):
-        folder = base.joinpath(*parts[:i])
-        if folder.is_symlink():
-            link = "/".join(((head,) if auto else ()) + parts[:i])
-            try:
-                there = folder.exists()  # False for a loop (ELOOP)
-            except OSError:  # PermissionError on 3.9 for a folder that cannot be read
-                there = False
-            if not there:
-                target = os.path.normpath(os.path.join(folder.parent, os.readlink(folder)))
-                return link, "skipped", f"a link to {target}, which is not on this machine; not restored"
-            resolved, inside = Path(os.path.realpath(folder)), Path(os.path.realpath(base))
-            if resolved != inside and inside not in resolved.parents:
-                return link, "blocked", f"a link to {resolved}, outside {base}; refusing to write through it"
+    # (folder, shown as, may leave base): for auto memory, also ~/.claude (or CLAUDE_CONFIG_DIR) down
+    # to its own folder, which live outside `root` and may be a link to dotfiles not on this machine
+    chain = [(f, head, False) for f in (base.parents[2], base.parents[1], base.parents[0], base)] if auto else []
+    chain += [(base.joinpath(*parts[:i]), "/".join(((head,) if auto else ()) + parts[:i]), True)
+              for i in range(1, len(parts) + 1)]
+    for folder, link, below in chain:
+        if not folder.is_symlink():
+            continue
+        try:
+            there = folder.exists()  # False for a loop (ELOOP)
+        except OSError:  # PermissionError on 3.9 for a folder that cannot be read
+            there = False
+        if not there:
+            target = os.path.join(os.path.realpath(folder.parent), os.readlink(folder))
+            return link, "skipped", f"a link to {os.path.normpath(target)}, which is not on this machine; not restored"
+        resolved, inside = Path(os.path.realpath(folder)), Path(os.path.realpath(base))
+        if below and resolved != inside and inside not in resolved.parents:
+            return link, "blocked", f"a link to {resolved}, outside {base}; refusing to write through it"
     return None
 
 
