@@ -2,11 +2,21 @@
 
 ## Unreleased
 
+## 0.8.1 - 2026-12-18
+
+Bug fixes: a linked Xcode folder is no longer synced twice, `install-hooks` keeps non-ASCII settings as
+written, and a relative store path works with an encrypted remote.
+
 - A global folder that links to another one punk syncs (Xcode's `ClaudeAgentConfig/agents` linked to
   `~/.claude/agents`, or the whole folder linked) is synced once, with a note, instead of every file
   being stored twice and drifting apart on other machines. Nothing under such a link is saved, restored
   or deleted on that machine, so another machine with a real folder there keeps syncing it. A link that
-  is the only way to its files (`~/.claude` linked into a dotfiles folder) is still followed (#63)
+  is the only way to its files (`~/.claude` linked into a dotfiles folder) is still followed. Copies a
+  store already holds under such a link stay there and are no longer updated from that machine. If no
+  machine uses that Xcode folder as its own (a machine without the link that synced on 0.8.0 has a copy
+  punk made, which is fine), remove them with `punk git rm -r records/global/<path>`, then `punk sync`.
+  On a machine that does use it, its unchanged files would then be reported stale, and
+  `restore --prune` would delete them (#63)
 - `punk install-hooks` keeps non-ASCII text in `~/.claude/settings.json` as written, instead of rewriting it as
   `\uXXXX` escapes (#60)
 - A relative `--home` or `PUNK_HOME` works with an encrypted remote: the store path was applied twice
