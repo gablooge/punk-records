@@ -158,7 +158,8 @@ def session(store: Store, action: str, cwd: Path, label: str = "") -> Outcome:
     """The work of a session start or end, for the global satellite and the project at `cwd`.
 
     start: pull if a remote is set (a failure is only a note), restore, update team subscriptions.
-    end:   save, then pull and push if a remote is set (a failure is only a note).
+    end:   save, then pull and push if a remote is set (a failure is only a note), then git's
+           housekeeping when it is due (skipped if another punk process has the store).
     Never raises. `label` names the step in a failure note (default `session <action>`).
     """
     out = Outcome()

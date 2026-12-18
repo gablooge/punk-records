@@ -124,7 +124,8 @@ GIT_STORE_CONFIG = ("core.autocrlf", "false")
 # After a fetch or commit, git starts `git maintenance run --auto` detached. Its repack deletes loose
 # objects and their folders, and is thought to have overlapped punk's next command (a rebase onto the
 # remote writing merged objects), failing with "unable to create temporary file" (#74). So punk's own
-# commands never start it; `sync` runs it once, in the foreground, after the push (`_maintain`).
+# commands never start it; `sync` and the session-end hook run it once, in the foreground, after the
+# push (`_maintain`), holding the store lock.
 # gc.autoDetach covers gits older than `git maintenance`, which run `gc --auto` after a command.
 GIT_NO_AUTO_MAINTENANCE = ("-c", "maintenance.auto=false", "-c", "gc.autoDetach=false")
 

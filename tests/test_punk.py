@@ -2804,6 +2804,7 @@ class TestEncryption(Base):
         maintenance = [(t, argv) for t, argv in ours if "maintenance" in argv or ("gc" in argv and "--auto" in argv)]
         self.assertTrue(maintenance, "no maintenance run seen")
         self.assertEqual([argv for _, argv in maintenance if "--detach" in argv], [])
+        self.assertTrue(all("--auto" in argv for _, argv in maintenance), maintenance)  # only when due
         self.assertTrue(all(t > first("push") > first("rebase") for t, _ in maintenance), maintenance)
         self.assertIn("- from A", (pb / "CLAUDE.md").read_text())
 
@@ -2820,13 +2821,16 @@ class TestEncryption(Base):
         with unittest.mock.patch.dict(os.environ, {"GIT_TRACE2_EVENT": str(trace)}):
             (pa / "CLAUDE.md").write_text("base\n- more\n")
             hooks.session(a, "end", pa)
-        started = sorted((e["time"], e["argv"]) for f in trace.iterdir()
-                         for e in map(json.loads, f.read_text(errors="replace").splitlines())
-                         if e.get("event") == "start")
+        by_sid = {e["sid"]: (e["time"], e["argv"]) for f in trace.iterdir()
+                  for e in map(json.loads, f.read_text(errors="replace").splitlines())
+                  if e.get("event") == "start"}
+        # the remote's own maintenance (under receive-pack) runs in the remote, not in the store
+        started = sorted(v for sid, v in by_sid.items()
+                         if not any("receive-pack" in x for x in by_sid.get(sid.rpartition("/")[0], ("", ()))[1]))
         push = next(t for t, argv in started if "push" in argv)
-        runs = [(t, argv) for t, argv in started if "maintenance" in argv and "--detach" not in argv]
+        runs = [(t, argv) for t, argv in started if "maintenance" in argv]
         self.assertEqual(len(runs), 2, runs)  # the store, and the encrypted transport repository
-        self.assertTrue(all(t > push for t, _ in runs), runs)
+        self.assertTrue(all(t > push and "--auto" in argv and "--detach" not in argv for t, argv in runs), runs)
         # the push fails (no remote any more): the store is still maintained
         self.remote.rename(self.tmp / "remote-gone")  # git's objects are read-only: no rmtree on Windows
         (pa / "CLAUDE.md").write_text("base\n- more\n- again\n")
