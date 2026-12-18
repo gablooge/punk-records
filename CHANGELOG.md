@@ -11,7 +11,10 @@ written, and a relative store path works with an encrypted remote.
   `~/.claude/agents`, or the whole folder linked) is synced once, with a note, instead of every file
   being stored twice and drifting apart on other machines. Nothing under such a link is saved, restored
   or deleted on that machine, so another machine with a real folder there keeps syncing it. A link that
-  is the only way to its files (`~/.claude` linked into a dotfiles folder) is still followed (#63)
+  is the only way to its files (`~/.claude` linked into a dotfiles folder) is still followed. Copies a
+  store already holds under such a link stay there and are no longer updated from that machine; if no
+  machine has a real folder there, remove them with `punk git rm -r records/global/<path>`, commit with
+  `punk git commit`, then `punk sync` (#63)
 - `punk install-hooks` keeps non-ASCII text in `~/.claude/settings.json` as written, instead of rewriting it as
   `\uXXXX` escapes (#60)
 - A relative `--home` or `PUNK_HOME` works with an encrypted remote: the store path was applied twice
