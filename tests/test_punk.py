@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -2832,11 +2833,60 @@ class TestEncryption(Base):
         with unittest.mock.patch.object(Store, "_maintain") as maintain:
             out = hooks.session(a, "end", pa)
         self.assertTrue(any("could not sync" in n for n in out.notes), out.notes)
-        maintain.assert_called_once_with()
+        maintain.assert_called_once_with(wait=False)
         with unittest.mock.patch.object(Store, "_maintain") as maintain:
             with self.assertRaises(PunkError):
                 a.sync()
         maintain.assert_called_once_with()  # a sync that fails is maintained too
+
+    @unittest.skipIf(os.name == "nt", "the lock holder below uses fcntl")
+    def test_the_session_end_hook_skips_maintenance_when_the_store_is_busy(self):
+        """#74, review round 3: another punk process taking the store right after the push must not
+        make the hook wait for the lock or report a pushed session end as failed."""
+        from punk_records import hooks
+        a, pa = self.machine("a")
+        (pa / "CLAUDE.md").write_text("base\n")
+        a.track(pa)
+        self.crypt(a).setup(str(self.remote))
+        holder = []
+        real_exchange = Store.exchange
+
+        def exchange(store, *args, **kwargs):
+            result = real_exchange(store, *args, **kwargs)
+            ready = self.tmp / "held"
+            holder.append(subprocess.Popen([sys.executable, "-c", (
+                "import fcntl, os, sys, time\n"
+                f"fd = os.open({str(store.root / '.git' / 'punk.lock')!r}, os.O_RDWR | os.O_CREAT)\n"
+                "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+                f"open({str(ready)!r}, 'w').close()\n"
+                "time.sleep(30)\n")]))
+            while not ready.exists():
+                time.sleep(0.05)
+            return result
+
+        (pa / "CLAUDE.md").write_text("base\n- more\n")
+        git_calls = []
+        real_git = Store.git
+
+        def git(store, *args, **kwargs):
+            git_calls.append(args)
+            return real_git(store, *args, **kwargs)
+
+        try:
+            with unittest.mock.patch.object(Store, "exchange", exchange), \
+                    unittest.mock.patch.object(Store, "git", git), \
+                    unittest.mock.patch.dict(os.environ, {"PUNK_LOCK_TIMEOUT": "20"}):
+                started = time.monotonic()
+                out = hooks.session(a, "end", pa)
+                took = time.monotonic() - started
+        finally:
+            for p in holder:
+                p.kill()
+                p.wait()
+        self.assertFalse(out.failed, out.notes)
+        self.assertEqual([n for n in out.notes if "failed" in n or "another punk" in n], [])
+        self.assertLess(took, 10)
+        self.assertNotIn("maintenance", [x for call in git_calls for x in call])
 
     def test_a_relative_home_works_with_an_encrypted_remote(self):
         """#61: `punk --home <relative> sync` doubled the store path in git commands (sE/sE/.git/...)."""

@@ -192,7 +192,10 @@ def session(store: Store, action: str, cwd: Path, label: str = "") -> Outcome:
                 out.notes.append(f"punk: saved locally but not shared: {e}")
             except PunkError as e:
                 out.notes.append(f"punk: saved locally but could not sync ({_first_line(e)})")
-            store._maintain()  # after the push, so a hook cut short loses only the housekeeping (#74)
+            try:  # after the push, so a hook cut short loses only the housekeeping (#74)
+                store._maintain(wait=False)
+            except PunkError:
+                pass  # another punk process has the store; the next session end does it
         out.notes += store.notices
         store.notices.clear()
         bad = [a for a in actions if a.kind in ("conflict", "blocked")]
