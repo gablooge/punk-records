@@ -997,6 +997,20 @@ class TestSync(Base):
         self.assertEqual(got, sorted([("skipped", "global", ".claude"), ("skipped", sid, AUTO_MEMORY),
                                       ("add", sid, "CLAUDE.md")]))
         self.assertFalse((home / "elsewhere").exists() or (self.tmp / "gone").exists())
+        # auto memory's project folder itself, and a config folder inside a link to dotfiles not here
+        (home / ".claude").unlink()
+        (home / "dotfiles/claude/projects").unlink()
+        (home / "dotfiles/claude/projects").mkdir()
+        (home / ".claude").symlink_to("dotfiles/claude", target_is_directory=True)
+        memory.parent.symlink_to(self.tmp / "gone", target_is_directory=True)
+        cases = [({}, memory.parent), ({"CLAUDE_CONFIG_DIR": str(home / "dots/claude")}, home / "dots")]
+        (home / "dots").symlink_to(self.tmp / "unmounted", target_is_directory=True)
+        for env, link in cases:
+            with self.subTest(link=link.name), unittest.mock.patch.dict(os.environ, env):
+                fresh()
+                got = {(a.kind, a.sat, a.rel): a.note for a in store.restore(ids=[sid])}
+                self.assertEqual(sorted(got), [("add", sid, "CLAUDE.md"), ("skipped", sid, AUTO_MEMORY)])
+                self.assertFalse((self.tmp / "gone").exists() or (self.tmp / "unmounted").exists())
 
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_restore_prune_never_deletes_behind_a_folder_linked_out_of_home(self):
