@@ -418,7 +418,7 @@ punk --agent acme/support session end --project ~/agents/support     # save, the
 
 - **Exit codes** the runner can act on: 0 done (a remote that cannot be reached is only a warning:
   the next run may get through); 2 a person has to act: a conflict or blocked file (local files are
-  never overwritten), a store that cannot merge its remote, or `age` missing for an encrypted store;
+  never overwritten), a folder linked out of the project that restore will not write through, a store that cannot merge its remote, or `age` missing for an encrypted store;
   1 it could not run (no store, project not tracked, store busy, a usage error). Whether the agent
   still runs after 1 or 2 is the runner's choice.
 - **One store, cloned.** Start the first machine's store with `punk init <url>` and every other one

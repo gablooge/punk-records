@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from punk_records import cli, secrets  # noqa: E402
-from punk_records.discover import discover, is_memory_path, scan  # noqa: E402
+from punk_records.discover import AUTO_MEMORY, auto_memory_dir, discover, is_memory_path, scan  # noqa: E402
 from punk_records.mcp import handle  # noqa: E402
 from punk_records.store import NeedsAttention, PunkError, Store, normalize_remote  # noqa: E402
 
@@ -869,6 +869,156 @@ class TestSync(Base):
             (xc / "ClaudeAgentConfig/agents").symlink_to(home / ".CLAUDE/Agents", target_is_directory=True)
             self.assertIn("Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig/agents",
                           scan(home, "global").duplicate_links)
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_restore_skips_a_linked_folder_it_cannot_write_through(self):
+        """A folder on the path that links to a folder not on this machine (a drive not mounted, a loop)
+        is reported once as skipped; one linking out of the satellite once as blocked. Restore used to
+        stop on either, FileExistsError or "refusing to write outside", before restoring the rest."""
+        home = Path(os.environ["HOME"])
+        xc = "Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig/agents"
+        (home / xc).mkdir(parents=True)
+        (home / xc / "r.md").write_text("- r\n")
+        (home / xc / "s.md").write_text("- s\n")
+        (home / ".claude").mkdir()
+        (home / ".claude/CLAUDE.md").write_text("- mine\n")
+        app = self.project("app")
+        (app / ".claude/rules").mkdir(parents=True)
+        (app / ".claude/rules/style.md").write_text("- tabs\n")
+        os.symlink("style.md", app / ".claude/rules/alias.md")  # symlinked memories under the link,
+        (app / "CLAUDE.md").write_text("- app\n")
+        os.symlink("../../CLAUDE.md", app / ".claude/rules/root.md")  # one to a file outside it,
+        os.symlink(".claude/rules/style.md", app / "AGENTS.md")  # and one from outside into it
+        memory = auto_memory_dir(app)
+        memory.mkdir(parents=True)
+        (memory / "MEMORY.md").write_text("- auto\n")
+        store = Store(self.tmp / "store")
+        store.init(machine="a")
+        sid = store.track(app)
+        store.save()
+        store._write_links(sid, {**store._links(sid), ".claude/run.sh": "CLAUDE.md"})  # tampered
+        store.commit("tampered")
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        loop = home / "loop"
+        loop.symlink_to(home / "loop2", target_is_directory=True)
+        (home / "loop2").symlink_to(loop, target_is_directory=True)
+        for target in (home / "notes/agents", self.tmp / "gone", outside, loop):
+            with self.subTest(target=target.name):
+                for folder in (home / xc, app / ".claude", memory):
+                    if folder.is_symlink():
+                        folder.unlink()
+                    shutil.rmtree(folder, ignore_errors=True)
+                (home / xc).symlink_to(target, target_is_directory=True)
+                (app / ".claude").symlink_to(loop if target == loop else app / "nowhere", target_is_directory=True)
+                memory.symlink_to(self.tmp / "unmounted", target_is_directory=True)
+                (home / ".claude/CLAUDE.md").unlink(missing_ok=True)  # files after the link come back
+                for f in (app / "CLAUDE.md", app / "AGENTS.md"):
+                    f.unlink(missing_ok=True)
+                state = store.load_state()
+                state["synced"], state["links"] = {}, {}  # as on a machine restoring these the first time
+                store.save_state(state)
+                actions = store.restore(force=True)
+                xc_kind = "blocked" if target == outside else "skipped"  # this machine never gets them
+                self.assertEqual(sorted((a.kind, a.sat, a.rel) for a in actions),
+                                 sorted([(xc_kind, "global", xc), ("skipped", sid, ".claude"),
+                                         ("skipped", sid, AUTO_MEMORY), ("add", "global", ".claude/CLAUDE.md"),
+                                         ("add", sid, "CLAUDE.md"),
+                                         ("blocked", sid, ".claude/run.sh")]))
+                self.assertEqual((home / ".claude/CLAUDE.md").read_text(), "- mine\n")
+                self.assertFalse((home / "notes").exists() or (self.tmp / "gone").exists()
+                                 or (app / "nowhere").exists() or (self.tmp / "unmounted").exists())
+                self.assertEqual(list(outside.iterdir()), [])
+        state = store.load_state()
+        state["synced"], state["links"] = {}, {}
+        store.save_state(state)
+        (app / ".claude").unlink()
+        locked = self.tmp / "locked"
+        (locked / "inner").mkdir(parents=True)
+        (app / ".claude").symlink_to(locked / "inner", target_is_directory=True)
+        locked.chmod(0)  # a folder this user cannot read: exists() raises PermissionError on 3.9
+        try:
+            kinds = {a.rel: a.kind for a in store.restore(ids=[sid])}
+        finally:
+            locked.chmod(0o755)
+        if os.geteuid() != 0:  # root reads it anyway
+            self.assertEqual(kinds[".claude"], "skipped")
+        (app / ".claude").unlink()
+        (app / ".claude").symlink_to(outside, target_is_directory=True)
+        actions = store.restore(ids=[sid])
+        self.assertIn(("blocked", ".claude"), [(a.kind, a.rel) for a in actions])
+        self.assertEqual(list(outside.iterdir()), [])
+        # a folder linked to another folder in HOME is written through as before
+        (home / xc).unlink()
+        (home / "xcode-agents").mkdir()
+        (home / xc).symlink_to(home / "xcode-agents", target_is_directory=True)
+        actions = store.restore(ids=["global"])
+        self.assertEqual(sorted((a.kind, a.rel) for a in actions), [("add", f"{xc}/r.md"), ("add", f"{xc}/s.md")])
+        self.assertEqual(sorted(p.name for p in (home / "xcode-agents").iterdir()), ["r.md", "s.md"])
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_restore_skips_auto_memory_behind_a_claude_folder_not_here(self):
+        """Review round 2: ~/.claude, or ~/.claude/projects, linked to dotfiles not on this machine made
+        restoring a project's auto memory fail with FileExistsError. A relative link's note names the
+        folder it really points to."""
+        home = Path(os.environ["HOME"])
+        (home / "dotfiles/claude/agents").mkdir(parents=True)
+        (home / "dotfiles/claude/agents/a.md").write_text("- a\n")
+        (home / ".claude").symlink_to("dotfiles/claude", target_is_directory=True)
+        app = self.project("app")
+        (app / "CLAUDE.md").write_text("- app\n")
+        memory = auto_memory_dir(app)
+        memory.mkdir(parents=True)
+        (memory / "MEMORY.md").write_text("- auto\n")
+        store = Store(self.tmp / "store")
+        store.init(machine="a")
+        sid = store.track(app)
+        store.save()
+
+        def fresh():
+            state = store.load_state()
+            state["synced"], state["links"] = {}, {}
+            store.save_state(state)
+            (app / "CLAUDE.md").unlink(missing_ok=True)
+        shutil.rmtree(home / "dotfiles/claude/agents")
+        (home / "dotfiles/claude/agents").symlink_to("../shared/agents", target_is_directory=True)
+        shutil.rmtree(home / "dotfiles/claude/projects")
+        (home / "dotfiles/claude/projects").symlink_to(self.tmp / "gone", target_is_directory=True)
+        fresh()
+        got = {(a.kind, a.sat, a.rel): a.note for a in store.restore()}
+        self.assertEqual(sorted(got), sorted([("skipped", "global", ".claude/agents"),
+                                              ("skipped", sid, AUTO_MEMORY), ("add", sid, "CLAUDE.md")]))
+        self.assertIn(str(Path(os.path.realpath(home)) / "dotfiles/shared/agents"),
+                      got[("skipped", "global", ".claude/agents")])
+        (home / ".claude").unlink()
+        (home / ".claude").symlink_to("elsewhere/claude", target_is_directory=True)  # not here at all
+        fresh()
+        got = sorted((a.kind, a.sat, a.rel) for a in store.restore())
+        self.assertEqual(got, sorted([("skipped", "global", ".claude"), ("skipped", sid, AUTO_MEMORY),
+                                      ("add", sid, "CLAUDE.md")]))
+        self.assertFalse((home / "elsewhere").exists() or (self.tmp / "gone").exists())
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_restore_prune_never_deletes_behind_a_folder_linked_out_of_home(self):
+        """Review of the above: `--prune` used to delete a file another machine removed from the
+        store through a folder that links out of HOME, though restore writes nothing there."""
+        home = Path(os.environ["HOME"])
+        xc = "Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig/agents"
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (outside / "r.md").write_text("- r\n")
+        (outside / "s.md").write_text("- s\n")
+        (home / xc).parent.mkdir(parents=True)
+        (home / xc).symlink_to(outside, target_is_directory=True)
+        store = Store(self.tmp / "store")
+        store.init(machine="a")
+        store.save()
+        self.assertEqual(sorted(store.load_state()["synced"]["global"]), [f"{xc}/r.md", f"{xc}/s.md"])
+        store.git("rm", "-q", f"records/global/{xc}/r.md")  # as if another machine removed it
+        store.git("commit", "-qm", "gone elsewhere")
+        actions = store.restore(prune=True)
+        self.assertEqual([(a.kind, a.rel) for a in actions], [("blocked", xc)])
+        self.assertEqual(sorted(p.name for p in outside.iterdir()), ["r.md", "s.md"])
 
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_a_linked_folder_leaves_another_machines_real_folder_alone(self):

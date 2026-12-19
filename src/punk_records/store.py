@@ -300,6 +300,50 @@ def _inside(root: Path, rel: str) -> bool:
     return parent == resolved_root or resolved_root in parent.parents
 
 
+def _linked_folder(root: Path, rel: str) -> tuple[str, str, str] | None:
+    """The folder on `rel`'s path that restore must not write through, as (folder, action kind, note):
+    "skipped" for a link to a folder not on this machine (a drive not mounted, a folder not made yet,
+    a loop), "blocked" for one that leaves `root`, since then this machine never gets the store's
+    copies. Writing through either used to stop the whole restore. None if `rel` can be written."""
+    head, _, rest = rel.partition("/")
+    auto = head == AUTO_MEMORY and bool(rest)
+    base, sub = (auto_memory_dir(root), rest) if auto else (root, rel)
+    parts = PurePosixPath(sub).parts[:-1]
+    # (folder, shown as, may leave base): for auto memory, also ~/.claude (or CLAUDE_CONFIG_DIR) down
+    # to its own folder, which live outside `root` and may be a link to dotfiles not on this machine
+    chain = [(f, head, False) for f in (base.parents[2], base.parents[1], base.parents[0], base)] if auto else []
+    chain += [(base.joinpath(*parts[:i]), "/".join(((head,) if auto else ()) + parts[:i]), True)
+              for i in range(1, len(parts) + 1)]
+    for folder, link, below in chain:
+        if not folder.is_symlink():
+            continue
+        try:
+            there = folder.exists()  # False for a loop (ELOOP)
+        except OSError:  # PermissionError on 3.9 for a folder that cannot be read
+            there = False
+        if not there:
+            target = os.path.join(os.path.realpath(folder.parent), os.readlink(folder))
+            return link, "skipped", f"a link to {os.path.normpath(target)}, which is not on this machine; not restored"
+        resolved, inside = Path(os.path.realpath(folder)), Path(os.path.realpath(base))
+        if below and resolved != inside and inside not in resolved.parents:
+            return link, "blocked", f"a link to {resolved}, outside {base}; refusing to write through it"
+    return None
+
+
+def _skip_linked(root: Path, rel: str, sid: str, skipped: set[str], actions: list,
+                 outside: bool = True) -> bool:
+    """True if a folder on `rel`'s path is one restore must not touch (`_linked_folder`), listed
+    the first time. With `outside` False, a folder leaving the satellite is left to the caller."""
+    linked = _linked_folder(root, rel)
+    if linked is None or (linked[1] == "blocked" and not outside):
+        return False
+    folder, kind, note = linked
+    if folder not in skipped:
+        skipped.add(folder)
+        actions.append(Action(kind, sid, folder, note))
+    return True
+
+
 OUTSIDE = "<outside>"
 
 
@@ -821,7 +865,7 @@ class Store:
 
     def _restore_links(self, sid: str, root: Path, kind: str, cfg: dict, state: dict,
                        recfiles: list[str], *, force: bool, prune: bool, dry_run: bool,
-                       dup: frozenset = frozenset()) -> list[Action]:
+                       skipped: set[str], dup: frozenset = frozenset()) -> list[Action]:
         """Recreate the store's symlinked memories locally, never clobbering local changes."""
         actions = []
         base = state["links"].setdefault(sid, {})
@@ -835,6 +879,10 @@ class Store:
             rec, old = stored.get(rel), base.get(rel)
             if rec is not None and not (is_memory_path(rel, kind, cfg) and is_memory_path(rec, kind, cfg)):
                 actions.append(Action("blocked", sid, rel, "symlink outside memory paths; refusing to create it"))
+                continue
+            # behind a folder linked to one not here; one that leaves the satellite is blocked below
+            if any(_skip_linked(root, r, sid, skipped, actions, outside=False)
+                   for r in (rel, rec) if r is not None):
                 continue
             if not _inside(root, rel) or (rec is not None and not _inside(root, rec)):
                 actions.append(Action("blocked", sid, rel, "symlink would leave the satellite; refusing"))
@@ -917,13 +965,16 @@ class Store:
                     recfiles.remove(rel)
                     if not dry_run:
                         synced.pop(rel, None)
-            actions.extend(self._restore_links(sid, root, kind, cfg, state, recfiles,
-                                               force=force, prune=prune, dry_run=dry_run, dup=dup))
+            skipped: set[str] = set()  # folders on the path restore does not write through
+            actions.extend(self._restore_links(sid, root, kind, cfg, state, recfiles, force=force,
+                                               prune=prune, dry_run=dry_run, dup=dup, skipped=skipped))
             stored_links = self._links(sid)
             for rel in recfiles:
                 if not is_memory_path(rel, kind, cfg):
                     actions.append(Action("blocked", sid, rel, "not a memory path; refusing to write it"))
                     continue
+                if _skip_linked(root, rel, sid, skipped, actions):
+                    continue  # writing through it would crash or leave the satellite
                 rdata = (self.records / sid / rel).read_bytes()
                 rec = sha(rdata)
                 dst = local_path(root, rel)
@@ -975,6 +1026,8 @@ class Store:
                     if not dry_run:         # stop tracking it, never delete the local copy
                         del synced[rel]
                     continue
+                if _skip_linked(root, rel, sid, skipped, actions):
+                    continue  # never delete, or stop tracking, a file behind such a folder
                 dst = local_path(root, rel)
                 if dst.is_symlink() and not (kind == "global" and followed_target(root, dst, cfg)):
                     continue  # became a symlink here; `punk save` records it
