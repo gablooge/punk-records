@@ -14,6 +14,11 @@
   machine then never gets the store's copies. `--prune` no longer deletes files behind such a folder.
   A project's auto memory is skipped the same way when `~/.claude` (or `CLAUDE_CONFIG_DIR`), or any
   folder above it or below it down to the memory folder, is such a link
+- `punk save` (and so `punk sync` and the session hooks) no longer removes files from the store when
+  a folder on their path is a link to a folder not on this machine right now (a drive not mounted,
+  dotfiles not checked out yet, a loop). It used to read them as deleted, so other machines saw them
+  as removed and `restore --prune` deleted their copies. Now it lists the folder once as skipped and
+  keeps the files and symlinked memories in the store until the folder is back (#78)
 
 ## 0.8.1 - 2026-12-18
 

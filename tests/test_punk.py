@@ -1013,6 +1013,85 @@ class TestSync(Base):
                 self.assertFalse((self.tmp / "gone").exists() or (self.tmp / "unmounted").exists())
 
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_save_keeps_files_behind_a_folder_not_here(self):
+        """#78: a folder linked to one not on this machine (a drive not mounted, dotfiles not checked
+        out, a loop) is not here right now, not deleted: save keeps its files, symlinked memories and
+        auto memory in the store, sync lists each folder once, and nothing changes when it is back."""
+        home = Path(os.environ["HOME"])
+        xc = "Library/Developer/Xcode/CodingAssistant/ClaudeAgentConfig/agents"
+        drive = home / "notes/agents"
+        drive.mkdir(parents=True)
+        (drive / "r.md").write_text("- r\n")
+        (home / xc).parent.mkdir(parents=True)
+        (home / xc).symlink_to(drive, target_is_directory=True)
+        claude = home / ".claude"
+        (claude / "agents").mkdir(parents=True)
+        (claude / "CLAUDE.md").write_text("- mine\n")
+        (claude / "agents/a.md").write_text("- a\n")
+        os.symlink("a.md", claude / "agents/alias.md")
+        app = self.project("app")
+        (app / "CLAUDE.md").write_text("- app\n")
+        memory = auto_memory_dir(app)
+        memory.mkdir(parents=True)
+        (memory / "MEMORY.md").write_text("- auto\n")
+        remote = self.tmp / "remote.git"
+        git("init", "-q", "--bare", str(remote), cwd=self.tmp)
+        store = Store(self.tmp / "store")
+        store.init(machine="a")
+        store.git("remote", "add", "origin", str(remote))
+        sid = store.track(app)
+        store.sync()
+
+        def records():
+            return sorted(p.relative_to(store.records).as_posix() for p in store.records.rglob("*.md"))
+        before, synced = records(), store.load_state()["synced"]
+        self.assertEqual(before, sorted([f"global/{xc}/r.md", "global/.claude/CLAUDE.md",
+                                         "global/.claude/agents/a.md", f"{sid}/CLAUDE.md",
+                                         f"{sid}/{AUTO_MEMORY}/MEMORY.md"]))
+        links = store._links("global")
+        self.assertEqual(links, {".claude/agents/alias.md": ".claude/agents/a.md"})
+        loop = home / "loop"
+        loop.symlink_to(home / "loop2", target_is_directory=True)
+        (home / "loop2").symlink_to(loop, target_is_directory=True)
+        for name in ("missing", "loop"):
+            with self.subTest(target=name):
+                (self.tmp / "away").mkdir()
+                for folder in (drive, claude):  # ~/.claude becomes a link to dotfiles not checked out
+                    shutil.move(str(folder), str(self.tmp / "away" / folder.name))
+                claude.symlink_to(loop if name == "loop" else home / "dotfiles/claude",
+                                  target_is_directory=True)
+                if name == "loop":
+                    (home / xc).unlink()
+                    (home / xc).symlink_to(loop, target_is_directory=True)
+                actions = store.sync()
+                self.assertEqual(sorted((a.kind, a.sat, a.rel) for a in actions),
+                                 sorted([("skipped", "global", ".claude"), ("skipped", "global", xc),
+                                         ("skipped", sid, AUTO_MEMORY)]))
+                self.assertEqual(records(), before)
+                self.assertEqual(store._links("global"), links)
+                self.assertEqual(store.load_state()["synced"], synced)
+                # back again: nothing to do
+                claude.unlink()
+                for folder in (drive, claude):
+                    shutil.move(str(self.tmp / "away" / folder.name), str(folder))
+                (self.tmp / "away").rmdir()
+                if name == "loop":
+                    (home / xc).unlink()
+                    (home / xc).symlink_to(drive, target_is_directory=True)
+                self.assertEqual(store.sync(), [])
+        # really deleted, with the folder here: still a deletion
+        (drive / "r.md").unlink()
+        os.unlink(claude / "agents/alias.md")
+        self.assertEqual(sorted((a.kind, a.rel, a.note) for a in store.save()),
+                         [("delete", ".claude/agents/alias.md", "symlink"), ("delete", f"{xc}/r.md", "")])
+        # ~/.claude linked out of HOME is still read by save, so a file deleted there is still deleted
+        shutil.move(str(claude), str(self.tmp / "outside-claude"))
+        claude.symlink_to(self.tmp / "outside-claude", target_is_directory=True)
+        store.save()
+        (self.tmp / "outside-claude/agents/a.md").unlink()
+        self.assertIn(("delete", ".claude/agents/a.md"), [(a.kind, a.rel) for a in store.save()])
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_restore_prune_never_deletes_behind_a_folder_linked_out_of_home(self):
         """Review of the above: `--prune` used to delete a file another machine removed from the
         store through a folder that links out of HOME, though restore writes nothing there."""

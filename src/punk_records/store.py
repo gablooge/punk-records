@@ -323,7 +323,7 @@ def _linked_folder(root: Path, rel: str) -> tuple[str, str, str] | None:
             there = False
         if not there:
             target = os.path.join(os.path.realpath(folder.parent), os.readlink(folder))
-            return link, "skipped", f"a link to {os.path.normpath(target)}, which is not on this machine; not restored"
+            return link, "skipped", f"a link to {os.path.normpath(target)}, which is not on this machine; left as it is"
         resolved, inside = Path(os.path.realpath(folder)), Path(os.path.realpath(base))
         if below and resolved != inside and inside not in resolved.parents:
             return link, "blocked", f"a link to {resolved}, outside {base}; refusing to write through it"
@@ -762,6 +762,8 @@ class Store:
             found, local_links = scanned.files, scanned.links
             actions.extend(Action("skipped", sid, rel, why) for rel, why in scanned.warnings)
             synced = state["synced"].setdefault(sid, {})
+            away = self._away(sid, root, set(synced) - set(found), set(state["links"].get(sid, {}))
+                              - set(local_links), actions)
             for rel in found:
                 data = local_path(root, rel).read_bytes()
                 loc = sha(data)
@@ -793,7 +795,7 @@ class Store:
                     target.write_bytes(out)
                     synced[rel] = {"local": loc, "record": sha(out)}
             found_set = set(found)
-            for rel in sorted(set(synced) - found_set):
+            for rel in sorted(set(synced) - found_set - away):  # away: not here right now (#78)
                 if under(rel, scanned.duplicate_links):  # a link here; another machine may have it for real
                     if not dry_run:
                         del synced[rel]
@@ -822,21 +824,38 @@ class Store:
                         _prune_empty_dirs(target.parent, self.records)
                         synced.pop(rel, None)
             actions.extend(self._save_links(sid, local_links, state, force=force, dry_run=dry_run,
-                                            dup=scanned.duplicate_links))
+                                            dup=scanned.duplicate_links, away=away))
         if not dry_run:
             self.save_state(state)
             n = sum(a.kind in ("add", "update", "delete") for a in actions)
             self.commit(message or f"save {n} memories from {state['machine']}")
         return actions
 
+    @staticmethod
+    def _away(sid: str, root: Path, gone: set[str], gone_links: set[str], actions: list) -> set[str]:
+        """Of the files and symlinked memories saved before and not found now, those behind a folder
+        that links to one not on this machine (a drive not mounted, dotfiles not checked out yet).
+        They are not here right now, not deleted, so save keeps them; the folder is listed once."""
+        away, listed = set(), set()
+        for rel in sorted(gone | gone_links):
+            linked = _linked_folder(root, rel)
+            if linked and linked[1] == "skipped":  # a folder that leaves the satellite: as before
+                away.add(rel)
+                if linked[0] not in listed:
+                    listed.add(linked[0])
+                    actions.append(Action("skipped", sid, linked[0], linked[2]))
+        return away
+
     def _save_links(self, sid: str, local: dict[str, str], state: dict, *, force: bool,
-                    dry_run: bool, dup: frozenset = frozenset()) -> list[Action]:
+                    dry_run: bool, dup: frozenset = frozenset(), away: set[str] = frozenset()) -> list[Action]:
         """Three-way merge of this machine's symlinked memories into satellites/<sid>.json."""
         actions = []
         base = state["links"].setdefault(sid, {})
         stored = self._links(sid)
         new = dict(stored)
         for rel in sorted(set(local) | set(stored) | set(base)):
+            if rel in away:  # behind a folder not here right now: not deleted (#78)
+                continue
             if under(rel, dup):  # a duplicate link here; another machine may have it for real (#63)
                 if not dry_run:
                     base.pop(rel, None)
@@ -1161,7 +1180,7 @@ class Store:
         from .team import Team
         for name, error in Team(self).update():  # read-only subscriptions; never block your own sync
             actions.append(Action("skipped", f"@{name}", note=f"could not update: {error}"))
-        actions += self.restore(ids)
+        actions += [a for a in self.restore(ids) if not (a.kind == "skipped" and a in actions)]
         self._maintain()
         if held:
             held.actions = actions
