@@ -300,11 +300,12 @@ def _inside(root: Path, rel: str) -> bool:
     return parent == resolved_root or resolved_root in parent.parents
 
 
-def _linked_folder(root: Path, rel: str) -> tuple[str, str, str] | None:
+def _linked_folder(root: Path, rel: str, missing_only: bool = False) -> tuple[str, str, str] | None:
     """The folder on `rel`'s path that restore must not write through, as (folder, action kind, note):
     "skipped" for a link to a folder not on this machine (a drive not mounted, a folder not made yet,
     a loop), "blocked" for one that leaves `root`, since then this machine never gets the store's
-    copies. Writing through either used to stop the whole restore. None if `rel` can be written."""
+    copies. Writing through either used to stop the whole restore. None if `rel` can be written.
+    With `missing_only`, only a link to a folder not here counts, wherever it is on the path."""
     head, _, rest = rel.partition("/")
     auto = head == AUTO_MEMORY and bool(rest)
     base, sub = (auto_memory_dir(root), rest) if auto else (root, rel)
@@ -325,7 +326,7 @@ def _linked_folder(root: Path, rel: str) -> tuple[str, str, str] | None:
             target = os.path.join(os.path.realpath(folder.parent), os.readlink(folder))
             return link, "skipped", f"a link to {os.path.normpath(target)}, which is not on this machine; left as it is"
         resolved, inside = Path(os.path.realpath(folder)), Path(os.path.realpath(base))
-        if below and resolved != inside and inside not in resolved.parents:
+        if below and not missing_only and resolved != inside and inside not in resolved.parents:
             return link, "blocked", f"a link to {resolved}, outside {base}; refusing to write through it"
     return None
 
@@ -838,8 +839,10 @@ class Store:
         They are not here right now, not deleted, so save keeps them; the folder is listed once."""
         away, listed = set(), set()
         for rel in sorted(gone | gone_links):
-            linked = _linked_folder(root, rel)
-            if linked and linked[1] == "skipped":  # a folder that leaves the satellite: as before
+            # a folder that leaves the satellite is read by save as before, but one not here below it
+            # (a drive not mounted inside a ~/.claude linked out of HOME) still holds back
+            linked = _linked_folder(root, rel, missing_only=True)
+            if linked:
                 away.add(rel)
                 if linked[0] not in listed:
                     listed.add(linked[0])
@@ -847,7 +850,7 @@ class Store:
         return away
 
     def _save_links(self, sid: str, local: dict[str, str], state: dict, *, force: bool,
-                    dry_run: bool, dup: frozenset = frozenset(), away: set[str] = frozenset()) -> list[Action]:
+                    dry_run: bool, dup: frozenset = frozenset(), away: frozenset | set = frozenset()) -> list[Action]:
         """Three-way merge of this machine's symlinked memories into satellites/<sid>.json."""
         actions = []
         base = state["links"].setdefault(sid, {})

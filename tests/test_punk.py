@@ -1067,6 +1067,8 @@ class TestSync(Base):
                 self.assertEqual(sorted((a.kind, a.sat, a.rel) for a in actions),
                                  sorted([("skipped", "global", ".claude"), ("skipped", "global", xc),
                                          ("skipped", sid, AUTO_MEMORY)]))
+                self.assertTrue(all(a.note.endswith("which is not on this machine; left as it is")
+                                    for a in actions))
                 self.assertEqual(records(), before)
                 self.assertEqual(store._links("global"), links)
                 self.assertEqual(store.load_state()["synced"], synced)
@@ -1079,6 +1081,14 @@ class TestSync(Base):
                     (home / xc).unlink()
                     (home / xc).symlink_to(drive, target_is_directory=True)
                 self.assertEqual(store.sync(), [])
+        # a folder restore lists that save did not (not synced here yet) is still listed by sync
+        shutil.move(str(drive), str(self.tmp / "drive-away"))
+        state = store.load_state()
+        state["synced"]["global"] = {k: v for k, v in state["synced"]["global"].items() if not k.startswith(xc)}
+        store.save_state(state)
+        self.assertEqual([(a.kind, a.rel) for a in store.sync()], [("skipped", xc)])
+        shutil.move(str(self.tmp / "drive-away"), str(drive))
+        store.sync()
         # really deleted, with the folder here: still a deletion
         (drive / "r.md").unlink()
         os.unlink(claude / "agents/alias.md")
@@ -1090,6 +1100,15 @@ class TestSync(Base):
         store.save()
         (self.tmp / "outside-claude/agents/a.md").unlink()
         self.assertIn(("delete", ".claude/agents/a.md"), [(a.kind, a.rel) for a in store.save()])
+        # but a drive not mounted below it holds back as anywhere else (review round 1)
+        (self.tmp / "drive2/agents").mkdir(parents=True)
+        (self.tmp / "drive2/agents/d.md").write_text("- d\n")
+        os.symlink(self.tmp / "drive2/agents", self.tmp / "outside-claude/skills")
+        store.save()
+        self.assertIn("global/.claude/skills/d.md", records())
+        shutil.move(str(self.tmp / "drive2"), str(self.tmp / "drive2-away"))
+        self.assertEqual([(a.kind, a.rel) for a in store.save()], [("skipped", ".claude/skills")])
+        self.assertIn("global/.claude/skills/d.md", records())
 
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_restore_prune_never_deletes_behind_a_folder_linked_out_of_home(self):
