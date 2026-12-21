@@ -309,9 +309,9 @@ def _linked_folder(root: Path, rel: str) -> tuple[str, str, str] | None:
     auto = head == AUTO_MEMORY and bool(rest)
     base, sub = (auto_memory_dir(root), rest) if auto else (root, rel)
     parts = PurePosixPath(sub).parts[:-1]
-    # (folder, shown as, may leave base): for auto memory, also ~/.claude (or CLAUDE_CONFIG_DIR) down
-    # to its own folder, which live outside `root` and may be a link to dotfiles not on this machine
-    chain = [(f, head, False) for f in (base.parents[2], base.parents[1], base.parents[0], base)] if auto else []
+    # (folder, shown as, may leave base): for auto memory, also every folder above its own, outside
+    # `root`: ~/.claude (or CLAUDE_CONFIG_DIR, or a folder holding it) may link to dotfiles not here
+    chain = [(f, head, False) for f in (*reversed(base.parents), base)] if auto else []
     chain += [(base.joinpath(*parts[:i]), "/".join(((head,) if auto else ()) + parts[:i]), True)
               for i in range(1, len(parts) + 1)]
     for folder, link, below in chain:

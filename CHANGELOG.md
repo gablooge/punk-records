@@ -12,8 +12,8 @@
   to write outside" before restoring anything after it. Now it lists that folder once and restores the
   rest: as skipped when the folder is not here, as blocked when it leaves the satellite, since this
   machine then never gets the store's copies. `--prune` no longer deletes files behind such a folder.
-  A project's auto memory is skipped the same way when `~/.claude` (or `CLAUDE_CONFIG_DIR`) itself is
-  such a link
+  A project's auto memory is skipped the same way when `~/.claude` (or `CLAUDE_CONFIG_DIR`), or any
+  folder above it or below it down to the memory folder, is such a link
 
 ## 0.8.1 - 2026-12-18
 
