@@ -1128,8 +1128,9 @@ class TestSync(Base):
         (app / ".claude/agents").mkdir(parents=True)
         (app / ".claude/agents/r.md").write_text("- r\n")
         memory = auto_memory_dir(app)
-        memory.mkdir(parents=True)
+        (memory / "sub").mkdir(parents=True)
         (memory / "MEMORY.md").write_text("- auto\n")
+        (memory / "sub/s.md").write_text("- s\n")
         store = Store(self.tmp / "store")
         store.init(machine="a")
         sid = store.track(app)
@@ -1138,7 +1139,7 @@ class TestSync(Base):
         def records():
             return sorted(p.relative_to(store.records).as_posix() for p in store.records.rglob("*.md"))
         before, synced, links = records(), store.load_state()["synced"], store._links("global")
-        self.assertEqual(len(before), 5)
+        self.assertEqual(len(before), 6)
         self.assertEqual(links, {".claude/agents/alias.md": ".claude/agents/a.md"})
 
         def shut(folders, mode, run):  # folders outermost first
@@ -1160,6 +1161,10 @@ class TestSync(Base):
             ([claude / "agents", app / ".claude/agents"], 0o444,
              [("global", ".claude/agents"), (sid, ".claude/agents")]),
             ([memory], 0, [(sid, AUTO_MEMORY)]),
+            ([memory / "sub"], 0o444, [(sid, f"{AUTO_MEMORY}/sub")]),  # a folder in auto memory
+            # entered but not listed: in HOME only scan knows it walks .claude/agents
+            ([claude / "agents", app / ".claude/agents"], 0o311,
+             [("global", ".claude/agents"), (sid, ".claude/agents")]),
             ([memory.parent], 0, [(sid, AUTO_MEMORY)]),  # a folder above auto memory
         ]
         for folders, mode, expected in cases:
@@ -1170,6 +1175,31 @@ class TestSync(Base):
                 self.assertEqual(store._links("global"), links)
                 self.assertEqual(store.load_state()["synced"], synced)
                 self.assertEqual(store.sync(), [])  # readable again: nothing to do
+        # a link into a folder that cannot be entered (dotfiles locked): the link is what is listed
+        dots = home / "dots"
+        dots.mkdir()
+        shutil.move(str(claude), str(dots / "claude"))
+        claude.symlink_to(dots / "claude", target_is_directory=True)
+        store.sync()  # a ~/.claude linked out stores its alias by content: not this test's business
+        linked = records()
+        actions = shut([dots], 0, store.sync)
+        self.assertEqual(rows(actions), sorted([("skipped", "global", ".claude"), ("skipped", sid, AUTO_MEMORY)]))
+        self.assertEqual(records(), linked)
+        self.assertEqual(store.sync(), [])
+        # folders punk only passes through need no listing (a 711 /home, a -wx ~/.claude): edits
+        # under them still sync, nothing is skipped
+        for i, folders in enumerate(([self.tmp], [dots / "claude"])):
+            with self.subTest(passed_through=folders[0].name):
+                (memory / "MEMORY.md").write_text(f"- auto {i}\n")
+                (dots / "claude/CLAUDE.md").write_text(f"- mine {i}\n")
+                actions = shut(folders, 0o311, store.sync)
+                self.assertEqual(sorted((a.kind, a.rel) for a in actions),
+                                 [("update", ".claude/CLAUDE.md"), ("update", f"{AUTO_MEMORY}/MEMORY.md")])
+        claude.unlink()
+        shutil.move(str(dots / "claude"), str(claude))
+        (claude / "CLAUDE.md").write_text("- mine\n")
+        (memory / "MEMORY.md").write_text("- auto\n")
+        store.sync()
         # never synced on this machine: restore writes nothing there, --force included, and says so
         state = store.load_state()
         state["synced"], state["links"] = {}, {}
@@ -1177,6 +1207,8 @@ class TestSync(Base):
         # save has nothing held back then, so it is scan that names each folder
         fresh = sorted([("skipped", "global", ".claude"), ("skipped", sid, ".claude"), ("skipped", sid, AUTO_MEMORY)])
         self.assertEqual(rows(shut([claude, app / ".claude"], 0, lambda: store.save(dry_run=True))), fresh)
+        self.assertEqual(rows(shut([memory / "sub"], 0o444, lambda: store.save(dry_run=True))),
+                         [("skipped", sid, f"{AUTO_MEMORY}/sub")])
         for force in (False, True):
             actions = shut([claude, app / ".claude"], 0, functools.partial(store.restore, force=force))
             self.assertEqual(rows([a for a in actions if a.kind == "skipped"]), fresh)

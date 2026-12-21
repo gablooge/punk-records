@@ -302,7 +302,8 @@ def _inside(root: Path, rel: str) -> bool:
     return parent == resolved_root or resolved_root in parent.parents
 
 
-def _linked_folder(root: Path, rel: str, missing_only: bool = False) -> tuple[str, str, str] | None:
+def _linked_folder(root: Path, rel: str, missing_only: bool = False, walked: bool = True
+                   ) -> tuple[str, str, str] | None:
     """The folder on `rel`'s path that restore must not write through, as (folder, action kind, note):
     "skipped" for a link to a folder not on this machine (a drive not mounted, a folder not made yet,
     a loop) or a folder that cannot be read (#81), "blocked" for one that leaves `root`, since then
@@ -314,11 +315,13 @@ def _linked_folder(root: Path, rel: str, missing_only: bool = False) -> tuple[st
     base, sub = (auto_memory_dir(root), rest) if auto else (root, rel)
     parts = PurePosixPath(sub).parts[:-1]
     # first, since nothing below a folder that cannot be read can even be looked at (#81)
-    shut = unreadable_folder(base.joinpath(*parts), Path(base.anchor) if auto else root)
+    # scan lists every folder below a project's root (`walked`) and in auto memory; in HOME it
+    # walks only some folders, so there save also holds back what scan reported (`_away`)
+    shut = unreadable_folder(base.joinpath(*parts), base if auto else root,
+                             listed=base if auto or walked else None)
     if shut is not None:
         if auto:
-            shown = "/".join((head, *shut.relative_to(base).parts)) if shut == base or base in shut.parents \
-                else head
+            shown = "/".join((head, *shut.relative_to(base).parts))
         else:
             shown = shut.relative_to(root).as_posix()
         return shown, "skipped", UNREADABLE
@@ -347,7 +350,7 @@ def _skip_linked(root: Path, rel: str, sid: str, skipped: set[str], actions: lis
                  outside: bool = True) -> bool:
     """True if a folder on `rel`'s path is one restore must not touch (`_linked_folder`), listed
     the first time. With `outside` False, a folder leaving the satellite is left to the caller."""
-    linked = _linked_folder(root, rel)
+    linked = _linked_folder(root, rel, walked=sid != GLOBAL_ID)
     if linked is None or (linked[1] == "blocked" and not outside):
         return False
     folder, kind, note = linked
@@ -849,19 +852,22 @@ class Store:
         """Of the files and symlinked memories saved before and not found now, those behind a folder
         that links to one not on this machine (a drive not mounted, dotfiles not checked out yet), or
         behind one that cannot be read (#81). They are not here right now, not deleted, so save keeps
-        them; the folder is listed once (scan may have listed it already)."""
+        them; the folder is listed once, by scan if it could not list it."""
         away, listed = set(), set()
+        # folders scan could not list (#81); in HOME only scan knows which folders it lists
+        shut = {a.rel for a in actions if a.kind == "skipped" and a.sat == sid and a.note == UNREADABLE}
         for rel in sorted(gone | gone_links):
+            if under(rel, shut):
+                away.add(rel)
+                continue
             # a folder that leaves the satellite is read by save as before, but one not here below it
             # (a drive not mounted inside a ~/.claude linked out of HOME) still holds back
-            linked = _linked_folder(root, rel, missing_only=True)
+            linked = _linked_folder(root, rel, missing_only=True, walked=sid != GLOBAL_ID)
             if linked:
                 away.add(rel)
                 if linked[0] not in listed:
                     listed.add(linked[0])
-                    act = Action("skipped", sid, linked[0], linked[2])
-                    if act not in actions:
-                        actions.append(act)
+                    actions.append(Action("skipped", sid, linked[0], linked[2]))
         return away
 
     def _save_links(self, sid: str, local: dict[str, str], state: dict, *, force: bool,

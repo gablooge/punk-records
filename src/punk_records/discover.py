@@ -293,16 +293,23 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
     def unreadable(folder: Path) -> None:
         warnings.add((_shown(root, folder), UNREADABLE))
 
-    def walk(start: Path) -> None:
+    def readable_walk(start: Path, shown=None):
+        """os.walk that lists a folder it cannot list or enter (#81) and looks no further under it."""
+        shown = shown or unreadable
+
         def failed(e: OSError) -> None:
             if isinstance(e, PermissionError) and e.filename:
-                unreadable(Path(e.filename))
+                shown(Path(e.filename))
 
         for dirpath, dirnames, filenames in os.walk(start, onerror=failed):
             if not os.access(dirpath, os.R_OK | os.X_OK):  # listed, but its files cannot be looked at
-                unreadable(Path(dirpath))
+                shown(Path(dirpath))
                 dirnames[:] = []
                 continue
+            yield dirpath, dirnames, filenames
+
+    def walk(start: Path) -> None:
+        for dirpath, dirnames, filenames in readable_walk(start):
             dirnames[:] = [d for d in dirnames if d not in PRUNE
                            and not (d == AUTO_MEMORY and Path(dirpath) == root)]
             for name in filenames:
@@ -311,10 +318,13 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
     if kind != "global":
         walk(root)  # basenames anywhere + project globs
         auto = auto_memory_dir(root)
-        blocked = unreadable_folder(auto, Path(auto.anchor))
+        blocked = unreadable_folder(auto, auto, listed=auto)  # above it: reached or not (PermissionError)
         if blocked:
             warnings.add((AUTO_MEMORY, UNREADABLE))
-        for dirpath, _, filenames in os.walk(auto) if not blocked and auto.is_dir() else ():
+
+        def auto_shown(folder: Path) -> None:
+            warnings.add(("/".join((AUTO_MEMORY, *folder.relative_to(auto).parts)), UNREADABLE))
+        for dirpath, _, filenames in readable_walk(auto, auto_shown) if not blocked and auto.is_dir() else ():
             for name in filenames:
                 full = Path(dirpath) / name
                 rel = f"{AUTO_MEMORY}/{full.relative_to(auto).as_posix()}"
@@ -339,11 +349,11 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
         folders = roots | {t.parent for t in literals if t.parent != root}
         # a folder that cannot be read (#81) is left out: nothing under it is looked at, saved as
         # deleted or written
-        blocked = {_shown(root, u) for u in (unreadable_folder(d, root) for d in folders | {root}) if u}
+        # a folder walked must be listed; one holding a literal (~/.claude for CLAUDE.md) only entered
+        blocked = {_shown(root, u) for u in [*(unreadable_folder(r, root, listed=r) for r in roots),
+                                             *(unreadable_folder(d, root) for d in folders - roots)] if u}
         for b in blocked:
             warnings.add((b, UNREADABLE))
-        if "." in blocked:
-            literals, roots, folders = [], set(), set()
 
         def keep(t: Path) -> bool:
             return not under(t.relative_to(root).as_posix(), blocked)
@@ -371,20 +381,25 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
     return Scan(sorted(found), dict(sorted(links.items())), sorted(warnings), dict(sorted(followed.items())))
 
 
-def unreadable_folder(path: Path, start: Path) -> Path | None:
+def unreadable_folder(path: Path, start: Path, listed: Path | None = None) -> Path | None:
     """The first folder from `start` down to `path` (both included) that is there but cannot be
-    listed or entered (#81), or None. Python 3.9 raises PermissionError under such a folder, and
-    newer Pythons read it as empty, so save took its files as deleted. Links are followed."""
+    entered, or, at or below `listed`, listed (#81); None if there is none. Python 3.9 raises
+    PermissionError under such a folder, and newer Pythons read it as empty, so save took its
+    files as deleted. A folder punk only passes through (a 711 /home) needs no listing. Links are
+    followed: one into a folder that cannot be entered is reported as itself."""
     here = start
     for part in ("",) + path.relative_to(start).parts:
         here = here / part if part else here
         try:
             st = os.stat(here)
+        except PermissionError:  # reached through a folder that cannot be entered (a link into it)
+            return here
         except OSError:  # not there (so nothing below it is), or a loop: not this check's business
             return None
         if not stat.S_ISDIR(st.st_mode):
             return None
-        if not os.access(here, os.R_OK | os.X_OK):
+        need = os.R_OK | os.X_OK if listed is not None and (here == listed or listed in here.parents) else os.X_OK
+        if not os.access(here, need):
             return here
     return None
 
