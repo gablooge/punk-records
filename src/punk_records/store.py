@@ -35,6 +35,7 @@ from urllib.parse import urlparse
 from . import secrets
 from .discover import (
     AUTO_MEMORY,
+    UNREADABLE,
     auto_memory_dir,
     followed_target,
     is_memory_path,
@@ -42,6 +43,7 @@ from .discover import (
     never_memory,
     scan,
     under,
+    unreadable_folder,
 )
 
 GLOBAL_ID = "global"
@@ -303,13 +305,23 @@ def _inside(root: Path, rel: str) -> bool:
 def _linked_folder(root: Path, rel: str, missing_only: bool = False) -> tuple[str, str, str] | None:
     """The folder on `rel`'s path that restore must not write through, as (folder, action kind, note):
     "skipped" for a link to a folder not on this machine (a drive not mounted, a folder not made yet,
-    a loop), "blocked" for one that leaves `root`, since then this machine never gets the store's
-    copies. Writing through either used to stop the whole restore. None if `rel` can be written.
-    With `missing_only`, only a link to a folder not here counts, wherever it is on the path."""
+    a loop) or a folder that cannot be read (#81), "blocked" for one that leaves `root`, since then
+    this machine never gets the store's copies. Writing through either used to stop the whole
+    restore. None if `rel` can be written. With `missing_only`, only a folder not here or not
+    readable counts, wherever it is on the path."""
     head, _, rest = rel.partition("/")
     auto = head == AUTO_MEMORY and bool(rest)
     base, sub = (auto_memory_dir(root), rest) if auto else (root, rel)
     parts = PurePosixPath(sub).parts[:-1]
+    # first, since nothing below a folder that cannot be read can even be looked at (#81)
+    shut = unreadable_folder(base.joinpath(*parts), Path(base.anchor) if auto else root)
+    if shut is not None:
+        if auto:
+            shown = "/".join((head, *shut.relative_to(base).parts)) if shut == base or base in shut.parents \
+                else head
+        else:
+            shown = shut.relative_to(root).as_posix()
+        return shown, "skipped", UNREADABLE
     # (folder, shown as, may leave base): for auto memory, also every folder above its own, outside
     # `root`: ~/.claude (or CLAUDE_CONFIG_DIR, or a folder holding it) may link to dotfiles not here
     chain = [(f, head, False) for f in (*reversed(base.parents), base)] if auto else []
@@ -835,8 +847,9 @@ class Store:
     @staticmethod
     def _away(sid: str, root: Path, gone: set[str], gone_links: set[str], actions: list) -> set[str]:
         """Of the files and symlinked memories saved before and not found now, those behind a folder
-        that links to one not on this machine (a drive not mounted, dotfiles not checked out yet).
-        They are not here right now, not deleted, so save keeps them; the folder is listed once."""
+        that links to one not on this machine (a drive not mounted, dotfiles not checked out yet), or
+        behind one that cannot be read (#81). They are not here right now, not deleted, so save keeps
+        them; the folder is listed once (scan may have listed it already)."""
         away, listed = set(), set()
         for rel in sorted(gone | gone_links):
             # a folder that leaves the satellite is read by save as before, but one not here below it
@@ -846,7 +859,9 @@ class Store:
                 away.add(rel)
                 if linked[0] not in listed:
                     listed.add(linked[0])
-                    actions.append(Action("skipped", sid, linked[0], linked[2]))
+                    act = Action("skipped", sid, linked[0], linked[2])
+                    if act not in actions:
+                        actions.append(act)
         return away
 
     def _save_links(self, sid: str, local: dict[str, str], state: dict, *, force: bool,

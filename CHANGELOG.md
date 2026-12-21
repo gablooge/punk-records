@@ -19,6 +19,11 @@
   dotfiles not checked out yet, a loop). It used to read them as deleted, so other machines saw them
   as removed and `restore --prune` deleted their copies. Now it lists the folder once as skipped and
   keeps the files and symlinked memories in the store until the folder is back (#78)
+- A folder punk cannot read (`chmod 000`, or owned by another user) no longer crashes every command
+  on Python 3.9, and newer Pythons no longer read it as empty: `punk save` used to take its files as
+  deleted, so other machines lost them. Now save keeps them in the store, restore writes nothing
+  there, and the folder is listed once as skipped. This covers `~/.claude` (or `CLAUDE_CONFIG_DIR`),
+  any folder under it or in a project, and the folders above a project's auto memory (#81)
 
 ## 0.8.1 - 2026-12-18
 

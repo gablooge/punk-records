@@ -90,6 +90,7 @@ TOOL_PARENTS = {".claude", "ClaudeAgentConfig"}
 # Skipped like any other dotfile there, but harmless and common enough not to mention on every save.
 QUIET_DOTFILES = {".DS_Store", ".gitignore", ".gitattributes", ".gitkeep", ".keep"}
 SKIPPED_DOTFILE = "a dotfile in a skill, command or agent folder (.env, credentials, ...); not synced"
+UNREADABLE = "a folder punk cannot read here; left as it is"
 
 
 def _tool_dotfile(parts: tuple[str, ...]) -> bool:
@@ -289,8 +290,19 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
               and not any(fnmatch.fnmatch(rel, pat) for pat in config.get("exclude", []))):
             warnings.add((rel, SKIPPED_DOTFILE))  # what the store excludes is not worth a word
 
+    def unreadable(folder: Path) -> None:
+        warnings.add((_shown(root, folder), UNREADABLE))
+
     def walk(start: Path) -> None:
-        for dirpath, dirnames, filenames in os.walk(start):
+        def failed(e: OSError) -> None:
+            if isinstance(e, PermissionError) and e.filename:
+                unreadable(Path(e.filename))
+
+        for dirpath, dirnames, filenames in os.walk(start, onerror=failed):
+            if not os.access(dirpath, os.R_OK | os.X_OK):  # listed, but its files cannot be looked at
+                unreadable(Path(dirpath))
+                dirnames[:] = []
+                continue
             dirnames[:] = [d for d in dirnames if d not in PRUNE
                            and not (d == AUTO_MEMORY and Path(dirpath) == root)]
             for name in filenames:
@@ -299,7 +311,10 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
     if kind != "global":
         walk(root)  # basenames anywhere + project globs
         auto = auto_memory_dir(root)
-        for dirpath, _, filenames in os.walk(auto) if auto.is_dir() else ():
+        blocked = unreadable_folder(auto, Path(auto.anchor))
+        if blocked:
+            warnings.add((AUTO_MEMORY, UNREADABLE))
+        for dirpath, _, filenames in os.walk(auto) if not blocked and auto.is_dir() else ():
             for name in filenames:
                 full = Path(dirpath) / name
                 rel = f"{AUTO_MEMORY}/{full.relative_to(auto).as_posix()}"
@@ -322,6 +337,19 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
         # ~/.claude already knows Xcode's folder linked to it is a duplicate (#63). Folders not
         # there yet count too: a link to one would otherwise be written through on a first restore.
         folders = roots | {t.parent for t in literals if t.parent != root}
+        # a folder that cannot be read (#81) is left out: nothing under it is looked at, saved as
+        # deleted or written
+        blocked = {_shown(root, u) for u in (unreadable_folder(d, root) for d in folders | {root}) if u}
+        for b in blocked:
+            warnings.add((b, UNREADABLE))
+        if "." in blocked:
+            literals, roots, folders = [], set(), set()
+
+        def keep(t: Path) -> bool:
+            return not under(t.relative_to(root).as_posix(), blocked)
+
+        literals, roots, folders = [t for t in literals if keep(t)], {r for r in roots if keep(r)}, \
+            {d for d in folders if keep(d)}
         duplicates: set[str] = set()
         seen: set[tuple] = set()
         for d in sorted(folders, key=lambda d: (_link_count(root, d), d)):  # a real path wins over a link
@@ -341,6 +369,31 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
         return Scan(sorted(found), dict(sorted(links.items())), sorted(warnings), dict(sorted(followed.items())),
                     frozenset(duplicates))
     return Scan(sorted(found), dict(sorted(links.items())), sorted(warnings), dict(sorted(followed.items())))
+
+
+def unreadable_folder(path: Path, start: Path) -> Path | None:
+    """The first folder from `start` down to `path` (both included) that is there but cannot be
+    listed or entered (#81), or None. Python 3.9 raises PermissionError under such a folder, and
+    newer Pythons read it as empty, so save took its files as deleted. Links are followed."""
+    here = start
+    for part in ("",) + path.relative_to(start).parts:
+        here = here / part if part else here
+        try:
+            st = os.stat(here)
+        except OSError:  # not there (so nothing below it is), or a loop: not this check's business
+            return None
+        if not stat.S_ISDIR(st.st_mode):
+            return None
+        if not os.access(here, os.R_OK | os.X_OK):
+            return here
+    return None
+
+
+def _shown(root: Path, folder: Path) -> str:
+    try:
+        return folder.relative_to(root).as_posix()
+    except ValueError:
+        return str(folder)
 
 
 def _last_link(root: Path, path: Path) -> str | None:
