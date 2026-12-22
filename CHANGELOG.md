@@ -25,7 +25,8 @@
   there, and the folder is listed once as skipped. This covers `~/.claude` (or `CLAUDE_CONFIG_DIR`),
   any folder under it or in a project, a link into such a folder, and the folders above a project's
   auto memory. A folder punk only passes through needs no listing, so a `711` `/home` changes
-  nothing (#81)
+  nothing, and a project folder punk cannot read that holds no synced memories (a database volume)
+  is not reported (#81)
 
 ## 0.8.1 - 2026-12-18
 

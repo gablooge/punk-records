@@ -309,7 +309,9 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
             yield dirpath, dirnames, filenames
 
     def walk(start: Path) -> None:
-        for dirpath, dirnames, filenames in readable_walk(start):
+        # quietly: a project may hold folders punk cannot read that hold no memories (a database
+        # volume); save and restore still list one that holds a synced file (#81)
+        for dirpath, dirnames, filenames in readable_walk(start, lambda folder: None):
             dirnames[:] = [d for d in dirnames if d not in PRUNE
                            and not (d == AUTO_MEMORY and Path(dirpath) == root)]
             for name in filenames:

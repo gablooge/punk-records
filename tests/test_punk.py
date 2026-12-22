@@ -1195,6 +1195,15 @@ class TestSync(Base):
                 actions = shut(folders, 0o311, store.sync)
                 self.assertEqual(sorted((a.kind, a.rel) for a in actions),
                                  [("update", ".claude/CLAUDE.md"), ("update", f"{AUTO_MEMORY}/MEMORY.md")])
+                # and real deletions under them still go through (review round 2)
+                (dots / "claude/agents/gone.md").write_text("- gone\n")
+                (memory / "gone.md").write_text("- gone\n")
+                store.sync()
+                (dots / "claude/agents/gone.md").unlink()
+                (memory / "gone.md").unlink()
+                actions = shut(folders, 0o311, store.sync)
+                self.assertEqual(sorted((a.kind, a.rel) for a in actions),
+                                 [("delete", ".claude/agents/gone.md"), ("delete", f"{AUTO_MEMORY}/gone.md")])
         claude.unlink()
         shutil.move(str(dots / "claude"), str(claude))
         (claude / "CLAUDE.md").write_text("- mine\n")
@@ -1204,17 +1213,34 @@ class TestSync(Base):
         state = store.load_state()
         state["synced"], state["links"] = {}, {}
         store.save_state(state)
-        # save has nothing held back then, so it is scan that names each folder
+        # save has nothing held back then, so it is scan that names each folder; a project's
+        # folders are named by save and restore only, so one holding no memories is not news
         fresh = sorted([("skipped", "global", ".claude"), ("skipped", sid, ".claude"), ("skipped", sid, AUTO_MEMORY)])
-        self.assertEqual(rows(shut([claude, app / ".claude"], 0, lambda: store.save(dry_run=True))), fresh)
-        self.assertEqual(rows(shut([memory / "sub"], 0o444, lambda: store.save(dry_run=True))),
-                         [("skipped", sid, f"{AUTO_MEMORY}/sub")])
+        self.assertEqual(rows(shut([claude, app / ".claude"], 0, lambda: store.save(dry_run=True))),
+                         [r for r in fresh if r[1:] != (sid, ".claude")])
+        for mode in (0o444, 0):  # entered but not listed, then neither (os.walk's onerror)
+            self.assertEqual(rows(shut([memory / "sub"], mode, lambda: store.save(dry_run=True))),
+                             [("skipped", sid, f"{AUTO_MEMORY}/sub")])
         for force in (False, True):
             actions = shut([claude, app / ".claude"], 0, functools.partial(store.restore, force=force))
             self.assertEqual(rows([a for a in actions if a.kind == "skipped"]), fresh)
             self.assertNotIn("conflict", [a.kind for a in actions])
         self.assertEqual([a.kind for a in store.restore()], [])
         self.assertEqual((claude / "CLAUDE.md").read_text(), "- mine\n")
+        # in HOME, a folder scan could not list is left alone by restore too, even one it could
+        # write to (review round 2): ~/.claude/agents entered, not listed
+        state = store.load_state()
+        state["synced"], state["links"] = {}, {}
+        store.save_state(state)
+        (claude / "agents/a.md").unlink()
+        actions = shut([claude / "agents"], 0o311, store.restore)
+        self.assertIn(("skipped", "global", ".claude/agents"), [(a.kind, a.sat, a.rel) for a in actions])
+        self.assertFalse((claude / "agents/a.md").exists())
+        store.restore()
+        # a project folder punk cannot read that holds no memories (a database volume): not news
+        (app / "pgdata").mkdir()
+        self.assertEqual(shut([app / "pgdata"], 0, store.sync), [])
+        self.assertEqual(shut([app / "pgdata"], 0, lambda: scan(app).warnings), [])
 
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_restore_prune_never_deletes_behind_a_folder_linked_out_of_home(self):

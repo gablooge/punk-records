@@ -347,10 +347,12 @@ def _linked_folder(root: Path, rel: str, missing_only: bool = False, walked: boo
 
 
 def _skip_linked(root: Path, rel: str, sid: str, skipped: set[str], actions: list,
-                 outside: bool = True) -> bool:
-    """True if a folder on `rel`'s path is one restore must not touch (`_linked_folder`), listed
-    the first time. With `outside` False, a folder leaving the satellite is left to the caller."""
-    linked = _linked_folder(root, rel, walked=sid != GLOBAL_ID)
+                 outside: bool = True, shut: frozenset = frozenset()) -> bool:
+    """True if a folder on `rel`'s path is one restore must not touch (`_linked_folder`, or in
+    `shut`: folders scan could not list), listed the first time. With `outside` False, a folder
+    leaving the satellite is left to the caller."""
+    listed = next((d for d in sorted(shut) if under(rel, (d,))), None)
+    linked = (listed, "skipped", UNREADABLE) if listed else _linked_folder(root, rel, walked=sid != GLOBAL_ID)
     if linked is None or (linked[1] == "blocked" and not outside):
         return False
     folder, kind, note = linked
@@ -908,7 +910,8 @@ class Store:
 
     def _restore_links(self, sid: str, root: Path, kind: str, cfg: dict, state: dict,
                        recfiles: list[str], *, force: bool, prune: bool, dry_run: bool,
-                       skipped: set[str], dup: frozenset = frozenset()) -> list[Action]:
+                       skipped: set[str], dup: frozenset = frozenset(), shut: frozenset = frozenset()
+                       ) -> list[Action]:
         """Recreate the store's symlinked memories locally, never clobbering local changes."""
         actions = []
         base = state["links"].setdefault(sid, {})
@@ -924,7 +927,7 @@ class Store:
                 actions.append(Action("blocked", sid, rel, "symlink outside memory paths; refusing to create it"))
                 continue
             # behind a folder linked to one not here; one that leaves the satellite is blocked below
-            if any(_skip_linked(root, r, sid, skipped, actions, outside=False)
+            if any(_skip_linked(root, r, sid, skipped, actions, outside=False, shut=shut)
                    for r in (rel, rec) if r is not None):
                 continue
             if not _inside(root, rel) or (rec is not None and not _inside(root, rec)):
@@ -1001,22 +1004,26 @@ class Store:
             kind = self._kind(sid)
             synced = state["synced"].setdefault(sid, {})
             recfiles = _files_under(self.records / sid)
-            dup = frozenset()
+            dup = shut = frozenset()
             if kind == "global":  # never write through a linked folder that duplicates another (#63)
-                dup = scan(root, kind, cfg).duplicate_links
+                scanned = scan(root, kind, cfg)
+                dup = scanned.duplicate_links
+                # in HOME only scan knows which folders it lists (#81): restore leaves those alone too
+                shut = frozenset(rel for rel, why in scanned.warnings if why == UNREADABLE)
                 for rel in [r for r in recfiles if under(r, dup)]:
                     recfiles.remove(rel)
                     if not dry_run:
                         synced.pop(rel, None)
             skipped: set[str] = set()  # folders on the path restore does not write through
             actions.extend(self._restore_links(sid, root, kind, cfg, state, recfiles, force=force,
-                                               prune=prune, dry_run=dry_run, dup=dup, skipped=skipped))
+                                               prune=prune, dry_run=dry_run, dup=dup, skipped=skipped,
+                                               shut=shut))
             stored_links = self._links(sid)
             for rel in recfiles:
                 if not is_memory_path(rel, kind, cfg):
                     actions.append(Action("blocked", sid, rel, "not a memory path; refusing to write it"))
                     continue
-                if _skip_linked(root, rel, sid, skipped, actions):
+                if _skip_linked(root, rel, sid, skipped, actions, shut=shut):
                     continue  # writing through it would crash or leave the satellite
                 rdata = (self.records / sid / rel).read_bytes()
                 rec = sha(rdata)
@@ -1069,7 +1076,7 @@ class Store:
                     if not dry_run:         # stop tracking it, never delete the local copy
                         del synced[rel]
                     continue
-                if _skip_linked(root, rel, sid, skipped, actions):
+                if _skip_linked(root, rel, sid, skipped, actions, shut=shut):
                     continue  # never delete, or stop tracking, a file behind such a folder
                 dst = local_path(root, rel)
                 if dst.is_symlink() and not (kind == "global" and followed_target(root, dst, cfg)):
