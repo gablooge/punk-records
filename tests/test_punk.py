@@ -1123,6 +1123,8 @@ class TestSync(Base):
         (claude / "CLAUDE.md").write_text("- mine\n")
         (claude / "agents/a.md").write_text("- a\n")
         os.symlink("a.md", claude / "agents/alias.md")
+        (claude / "skills/foo").mkdir(parents=True)  # one folder per skill, below the walk root
+        (claude / "skills/foo/SKILL.md").write_text("- foo\n")
         app = self.project("app")
         (app / "CLAUDE.md").write_text("- app\n")
         (app / ".claude/agents").mkdir(parents=True)
@@ -1139,7 +1141,7 @@ class TestSync(Base):
         def records():
             return sorted(p.relative_to(store.records).as_posix() for p in store.records.rglob("*.md"))
         before, synced, links = records(), store.load_state()["synced"], store._links("global")
-        self.assertEqual(len(before), 6)
+        self.assertEqual(len(before), 7)
         self.assertEqual(links, {".claude/agents/alias.md": ".claude/agents/a.md"})
 
         def shut(folders, mode, run):  # folders outermost first
@@ -1166,6 +1168,8 @@ class TestSync(Base):
             ([claude / "agents", app / ".claude/agents"], 0o311,
              [("global", ".claude/agents"), (sid, ".claude/agents")]),
             ([memory.parent], 0, [(sid, AUTO_MEMORY)]),  # a folder above auto memory
+            # below a walk root in HOME, where only scan's row keeps save from deleting (round 3)
+            ([claude / "skills/foo"], 0o311, [("global", ".claude/skills/foo")]),
         ]
         for folders, mode, expected in cases:
             with self.subTest(folders=[f.name for f in folders], mode=oct(mode)):
@@ -1233,14 +1237,26 @@ class TestSync(Base):
         state["synced"], state["links"] = {}, {}
         store.save_state(state)
         (claude / "agents/a.md").unlink()
-        actions = shut([claude / "agents"], 0o311, store.restore)
-        self.assertIn(("skipped", "global", ".claude/agents"), [(a.kind, a.sat, a.rel) for a in actions])
+        (claude / "agents/alias.md").unlink()  # its link record too (review round 3)
+        (claude / "skills/foo/SKILL.md").unlink()
+        actions = shut([claude / "agents", claude / "skills/foo"], 0o311, store.restore)
+        self.assertEqual(sorted((a.kind, a.rel) for a in actions if a.sat == "global"),
+                         [("skipped", ".claude/agents"), ("skipped", ".claude/skills/foo")])
         self.assertFalse((claude / "agents/a.md").exists())
+        self.assertFalse(os.path.lexists(claude / "agents/alias.md"))
+        self.assertFalse((claude / "skills/foo/SKILL.md").exists())
         store.restore()
+        self.assertTrue((claude / "agents/alias.md").is_symlink())
         # a project folder punk cannot read that holds no memories (a database volume): not news
         (app / "pgdata").mkdir()
         self.assertEqual(shut([app / "pgdata"], 0, store.sync), [])
         self.assertEqual(shut([app / "pgdata"], 0, lambda: scan(app).warnings), [])
+        # --prune leaves a file there too when another machine removed its record (review round 3)
+        store.git("rm", "-q", "records/global/.claude/agents/a.md", "records/global/.claude/skills/foo/SKILL.md")
+        store.git("commit", "-qm", "gone elsewhere")
+        shut([claude / "agents", claude / "skills/foo"], 0o311, functools.partial(store.restore, prune=True))
+        self.assertTrue((claude / "agents/a.md").is_file())
+        self.assertTrue((claude / "skills/foo/SKILL.md").is_file())
 
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_restore_prune_never_deletes_behind_a_folder_linked_out_of_home(self):

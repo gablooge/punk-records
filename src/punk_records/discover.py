@@ -309,9 +309,11 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
             yield dirpath, dirnames, filenames
 
     def walk(start: Path) -> None:
-        # quietly: a project may hold folders punk cannot read that hold no memories (a database
-        # volume); save and restore still list one that holds a synced file (#81)
-        for dirpath, dirnames, filenames in readable_walk(start, lambda folder: None):
+        # a project walks quietly: it may hold folders punk cannot read that hold no memories (a
+        # database volume), and save and restore still list one that holds a synced file. HOME
+        # does not: there the row is what keeps save from deleting a skill folder at 311 (#81)
+        quiet = (lambda folder: None) if kind != "global" else None
+        for dirpath, dirnames, filenames in readable_walk(start, quiet):
             dirnames[:] = [d for d in dirnames if d not in PRUNE
                            and not (d == AUTO_MEMORY and Path(dirpath) == root)]
             for name in filenames:
