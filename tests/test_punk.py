@@ -1,4 +1,5 @@
 import contextlib
+import functools
 import io
 import json
 import os
@@ -15,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from punk_records import cli, secrets  # noqa: E402
-from punk_records.discover import AUTO_MEMORY, auto_memory_dir, discover, is_memory_path, scan  # noqa: E402
+from punk_records.discover import AUTO_MEMORY, UNREADABLE, auto_memory_dir, discover, is_memory_path, scan  # noqa: E402
 from punk_records.mcp import handle  # noqa: E402
 from punk_records.store import NeedsAttention, PunkError, Store, normalize_remote  # noqa: E402
 
@@ -1109,6 +1110,160 @@ class TestSync(Base):
         shutil.move(str(self.tmp / "drive2"), str(self.tmp / "drive2-away"))
         self.assertEqual([(a.kind, a.rel) for a in store.save()], [("skipped", ".claude/skills")])
         self.assertIn("global/.claude/skills/d.md", records())
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "chmod does not stop reads on Windows or for root")
+    def test_a_folder_punk_cannot_read_is_left_as_it_is(self):
+        """#81: a folder punk cannot list or enter (chmod 000, owned by someone else) crashed every
+        command on Python 3.9, and newer Pythons read it as empty, so save deleted its files from the
+        store for every machine. Now save keeps them, restore writes nothing there, and each folder
+        is listed once."""
+        home = Path(os.environ["HOME"])
+        claude = home / ".claude"
+        (claude / "agents").mkdir(parents=True)
+        (claude / "CLAUDE.md").write_text("- mine\n")
+        (claude / "agents/a.md").write_text("- a\n")
+        os.symlink("a.md", claude / "agents/alias.md")
+        (claude / "skills/foo").mkdir(parents=True)  # one folder per skill, below the walk root
+        (claude / "skills/foo/SKILL.md").write_text("- foo\n")
+        app = self.project("app")
+        (app / "CLAUDE.md").write_text("- app\n")
+        (app / ".claude/agents").mkdir(parents=True)
+        (app / ".claude/agents/r.md").write_text("- r\n")
+        memory = auto_memory_dir(app)
+        (memory / "sub").mkdir(parents=True)
+        (memory / "MEMORY.md").write_text("- auto\n")
+        (memory / "sub/s.md").write_text("- s\n")
+        store = Store(self.tmp / "store")
+        store.init(machine="a")
+        sid = store.track(app)
+        store.sync()
+
+        def records():
+            return sorted(p.relative_to(store.records).as_posix() for p in store.records.rglob("*.md"))
+        before, synced, links = records(), store.load_state()["synced"], store._links("global")
+        self.assertEqual(len(before), 7)
+        self.assertEqual(links, {".claude/agents/alias.md": ".claude/agents/a.md"})
+
+        def shut(folders, mode, run):  # folders outermost first
+            for f in reversed(folders):
+                f.chmod(mode)
+            try:
+                return run()
+            finally:
+                for f in folders:
+                    f.chmod(0o755)
+
+        def rows(actions):
+            self.assertTrue(all(a.note == UNREADABLE for a in actions), actions)
+            return sorted((a.kind, a.sat, a.rel) for a in actions)
+        cases = [  # (folders shut, mode, rows sync lists); auto memory is under ~/.claude
+            ([claude, app / ".claude"], 0,
+             [("global", ".claude"), (sid, ".claude"), (sid, AUTO_MEMORY)]),
+            # listed, but its files cannot be looked at
+            ([claude / "agents", app / ".claude/agents"], 0o444,
+             [("global", ".claude/agents"), (sid, ".claude/agents")]),
+            ([memory], 0, [(sid, AUTO_MEMORY)]),
+            ([memory / "sub"], 0o444, [(sid, f"{AUTO_MEMORY}/sub")]),  # a folder in auto memory
+            # entered but not listed: in HOME only scan knows it walks .claude/agents
+            ([claude / "agents", app / ".claude/agents"], 0o311,
+             [("global", ".claude/agents"), (sid, ".claude/agents")]),
+            ([memory.parent], 0, [(sid, AUTO_MEMORY)]),  # a folder above auto memory
+            # below a walk root in HOME, where only scan's row keeps save from deleting (round 3)
+            ([claude / "skills/foo"], 0o311, [("global", ".claude/skills/foo")]),
+        ]
+        for folders, mode, expected in cases:
+            with self.subTest(folders=[f.name for f in folders], mode=oct(mode)):
+                actions = shut(folders, mode, store.sync)
+                self.assertEqual(rows(actions), sorted(("skipped",) + r for r in expected))
+                self.assertEqual(records(), before)
+                self.assertEqual(store._links("global"), links)
+                self.assertEqual(store.load_state()["synced"], synced)
+                self.assertEqual(store.sync(), [])  # readable again: nothing to do
+        # a link into a folder that cannot be entered (dotfiles locked): the link is what is listed
+        dots = home / "dots"
+        dots.mkdir()
+        shutil.move(str(claude), str(dots / "claude"))
+        claude.symlink_to(dots / "claude", target_is_directory=True)
+        store.sync()  # a ~/.claude linked out stores its alias by content: not this test's business
+        linked = records()
+        actions = shut([dots], 0, store.sync)
+        self.assertEqual(rows(actions), sorted([("skipped", "global", ".claude"), ("skipped", sid, AUTO_MEMORY)]))
+        self.assertEqual(records(), linked)
+        self.assertEqual(store.sync(), [])
+        # folders punk only passes through need no listing (a 711 /home, a -wx ~/.claude): edits
+        # under them still sync, nothing is skipped
+        for i, folders in enumerate(([self.tmp], [dots / "claude"])):
+            with self.subTest(passed_through=folders[0].name):
+                (memory / "MEMORY.md").write_text(f"- auto {i}\n")
+                (dots / "claude/CLAUDE.md").write_text(f"- mine {i}\n")
+                actions = shut(folders, 0o311, store.sync)
+                self.assertEqual(sorted((a.kind, a.rel) for a in actions),
+                                 [("update", ".claude/CLAUDE.md"), ("update", f"{AUTO_MEMORY}/MEMORY.md")])
+                # and real deletions under them still go through (review round 2)
+                (dots / "claude/agents/gone.md").write_text("- gone\n")
+                (memory / "gone.md").write_text("- gone\n")
+                store.sync()
+                (dots / "claude/agents/gone.md").unlink()
+                (memory / "gone.md").unlink()
+                actions = shut(folders, 0o311, store.sync)
+                self.assertEqual(sorted((a.kind, a.rel) for a in actions),
+                                 [("delete", ".claude/agents/gone.md"), ("delete", f"{AUTO_MEMORY}/gone.md")])
+        claude.unlink()
+        shutil.move(str(dots / "claude"), str(claude))
+        (claude / "CLAUDE.md").write_text("- mine\n")
+        (memory / "MEMORY.md").write_text("- auto\n")
+        store.sync()
+        # never synced on this machine: restore writes nothing there, --force included, and says so
+        state = store.load_state()
+        state["synced"], state["links"] = {}, {}
+        store.save_state(state)
+        # save has nothing held back then, so it is scan that names each folder; a project's
+        # folders are named by save and restore only, so one holding no memories is not news
+        fresh = sorted([("skipped", "global", ".claude"), ("skipped", sid, ".claude"), ("skipped", sid, AUTO_MEMORY)])
+        self.assertEqual(rows(shut([claude, app / ".claude"], 0, lambda: store.save(dry_run=True))),
+                         [r for r in fresh if r[1:] != (sid, ".claude")])
+        for mode in (0o444, 0):  # entered but not listed, then neither (os.walk's onerror)
+            self.assertEqual(rows(shut([memory / "sub"], mode, lambda: store.save(dry_run=True))),
+                             [("skipped", sid, f"{AUTO_MEMORY}/sub")])
+        for force in (False, True):
+            actions = shut([claude, app / ".claude"], 0, functools.partial(store.restore, force=force))
+            self.assertEqual(rows([a for a in actions if a.kind == "skipped"]), fresh)
+            self.assertNotIn("conflict", [a.kind for a in actions])
+        self.assertEqual([a.kind for a in store.restore()], [])
+        self.assertEqual((claude / "CLAUDE.md").read_text(), "- mine\n")
+        # in HOME, a folder scan could not list is left alone by restore too, even one it could
+        # write to (review round 2): ~/.claude/agents entered, not listed
+        state = store.load_state()
+        state["synced"], state["links"] = {}, {}
+        store.save_state(state)
+        (claude / "agents/a.md").unlink()
+        (claude / "agents/alias.md").unlink()  # its link record too (review round 3)
+        (claude / "skills/foo/SKILL.md").unlink()
+        # and in a project, and in auto memory, where save and restore see it themselves (round 4)
+        for f in (app / ".claude/agents/r.md", memory / "MEMORY.md", memory / "sub/s.md"):
+            f.unlink()
+        actions = shut([claude / "agents", claude / "skills/foo", app / ".claude/agents", memory],
+                       0o311, store.restore)
+        self.assertEqual(rows(actions), sorted([
+            ("skipped", "global", ".claude/agents"), ("skipped", "global", ".claude/skills/foo"),
+            ("skipped", sid, ".claude/agents"), ("skipped", sid, AUTO_MEMORY)]))
+        for f in (claude / "agents/a.md", claude / "skills/foo/SKILL.md", app / ".claude/agents/r.md",
+                  memory / "MEMORY.md", memory / "sub/s.md"):
+            self.assertFalse(f.exists(), f)
+        self.assertFalse(os.path.lexists(claude / "agents/alias.md"))
+        store.restore()
+        self.assertTrue((memory / "sub/s.md").is_file())
+        self.assertTrue((claude / "agents/alias.md").is_symlink())
+        # a project folder punk cannot read that holds no memories (a database volume): not news
+        (app / "pgdata").mkdir()
+        self.assertEqual(shut([app / "pgdata"], 0, store.sync), [])
+        self.assertEqual(shut([app / "pgdata"], 0, lambda: scan(app).warnings), [])
+        # --prune leaves a file there too when another machine removed its record (review round 3)
+        store.git("rm", "-q", "records/global/.claude/agents/a.md", "records/global/.claude/skills/foo/SKILL.md")
+        store.git("commit", "-qm", "gone elsewhere")
+        shut([claude / "agents", claude / "skills/foo"], 0o311, functools.partial(store.restore, prune=True))
+        self.assertTrue((claude / "agents/a.md").is_file())
+        self.assertTrue((claude / "skills/foo/SKILL.md").is_file())
 
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_restore_prune_never_deletes_behind_a_folder_linked_out_of_home(self):
