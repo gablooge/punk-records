@@ -1239,13 +1239,20 @@ class TestSync(Base):
         (claude / "agents/a.md").unlink()
         (claude / "agents/alias.md").unlink()  # its link record too (review round 3)
         (claude / "skills/foo/SKILL.md").unlink()
-        actions = shut([claude / "agents", claude / "skills/foo"], 0o311, store.restore)
-        self.assertEqual(sorted((a.kind, a.rel) for a in actions if a.sat == "global"),
-                         [("skipped", ".claude/agents"), ("skipped", ".claude/skills/foo")])
-        self.assertFalse((claude / "agents/a.md").exists())
+        # and in a project, and in auto memory, where save and restore see it themselves (round 4)
+        for f in (app / ".claude/agents/r.md", memory / "MEMORY.md", memory / "sub/s.md"):
+            f.unlink()
+        actions = shut([claude / "agents", claude / "skills/foo", app / ".claude/agents", memory],
+                       0o311, store.restore)
+        self.assertEqual(rows(actions), sorted([
+            ("skipped", "global", ".claude/agents"), ("skipped", "global", ".claude/skills/foo"),
+            ("skipped", sid, ".claude/agents"), ("skipped", sid, AUTO_MEMORY)]))
+        for f in (claude / "agents/a.md", claude / "skills/foo/SKILL.md", app / ".claude/agents/r.md",
+                  memory / "MEMORY.md", memory / "sub/s.md"):
+            self.assertFalse(f.exists(), f)
         self.assertFalse(os.path.lexists(claude / "agents/alias.md"))
-        self.assertFalse((claude / "skills/foo/SKILL.md").exists())
         store.restore()
+        self.assertTrue((memory / "sub/s.md").is_file())
         self.assertTrue((claude / "agents/alias.md").is_symlink())
         # a project folder punk cannot read that holds no memories (a database volume): not news
         (app / "pgdata").mkdir()

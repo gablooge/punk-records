@@ -23,8 +23,8 @@
   on Python 3.9, and newer Pythons no longer read it as empty: `punk save` used to take its files as
   deleted, so other machines lost them. Now save keeps them in the store, restore writes nothing
   there, and the folder is listed once as skipped. This covers `~/.claude` (or `CLAUDE_CONFIG_DIR`),
-  any folder under it or in a project, a link into such a folder, and the folders above a project's
-  auto memory. A folder punk only passes through needs no listing, so a `711` `/home` changes
+  any folder under it or in a project, a folder link into such a folder, and the folders above a
+  project's auto memory (a file link into one is not covered yet). A folder punk only passes through needs no listing, so a `711` `/home` changes
   nothing, and a project folder punk cannot read that holds no synced memories (a database volume)
   is not reported (#81)
 
