@@ -91,6 +91,11 @@ TOOL_PARENTS = {".claude", "ClaudeAgentConfig"}
 QUIET_DOTFILES = {".DS_Store", ".gitignore", ".gitattributes", ".gitkeep", ".keep"}
 SKIPPED_DOTFILE = "a dotfile in a skill, command or agent folder (.env, credentials, ...); not synced"
 UNREADABLE = "a folder punk cannot read here; left as it is"
+# a symlinked memory whose file cannot be reached here is not a deletion either: save keeps its record
+# and restore leaves the link alone (#84)
+UNREADABLE_LINK = "a link into a folder punk cannot read here; left as it is"
+MISSING_LINK = "a link to a file that is not here; left as it is"
+HELD = frozenset({UNREADABLE, UNREADABLE_LINK, MISSING_LINK})
 
 
 def _tool_dotfile(parts: tuple[str, ...]) -> bool:
@@ -234,8 +239,10 @@ def classify_link(root: Path, full: Path, kind: str, config: dict | None = None
     config = config or {}
     try:
         target = full.resolve(strict=True)
+    except PermissionError:  # its target is in a folder punk cannot read (#84)
+        return None, None, UNREADABLE_LINK
     except (OSError, RuntimeError):  # missing target, or a symlink loop (RuntimeError on 3.9)
-        return None, None, "broken symlink; skipped"
+        return None, None, MISSING_LINK
     try:
         trel = target.relative_to(Path(root).resolve()).as_posix()
     except ValueError:
