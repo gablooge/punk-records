@@ -1434,7 +1434,10 @@ class Store:
             raise PunkError(f"{sid}/{rel} was removed since you read it; read it again")
         if current is not None and sha(current) != base_sha256:
             raise PunkError(f"{sid}/{rel} changed since you read it; read it again and redo the edit")
-        if local_root and any(a.rel == rel for a in self.save([sid], dry_run=True)):
+        row = next((a for a in self.save([sid], dry_run=True) if a.rel == rel), None) if local_root else None
+        if row is not None and row.kind == "skipped":  # held here (#86): `punk save` would not help
+            raise PunkError(f"{sid}/{rel}: {row.note}; nothing written")
+        if row is not None:
             raise PunkError(f"{sid}/{rel} has unsaved edits on this machine; run `punk save` (or append "
                             f"instead) so they are not overwritten")
         data = content.replace("\r\n", "\n")

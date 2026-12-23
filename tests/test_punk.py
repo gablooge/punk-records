@@ -1,6 +1,7 @@
 import contextlib
 import copy
 import functools
+import hashlib
 import io
 import json
 import os
@@ -1379,6 +1380,21 @@ class TestSync(Base):
                                  ("update", sid, f"{AUTO_MEMORY}/MEMORY.md")]))
         self.assertEqual((app / "CLAUDE.md").read_text(), "- app, b\n")
         self.assertEqual(store.sync(), [])
+        # write_memory refuses over a file punk cannot read, and says why (review 1)
+        base = hashlib.sha256((store.records / sid / "CLAUDE.md").read_bytes()).hexdigest()
+        (app / "CLAUDE.md").chmod(0)
+        try:
+            with self.assertRaisesRegex(PunkError, "cannot read here; left as it is; nothing written"):
+                store.write(sid, "CLAUDE.md", "- new\n", base)
+        finally:
+            (app / "CLAUDE.md").chmod(0o644)
+        self.assertEqual((store.records / sid / "CLAUDE.md").read_text(), "- app, b\n")
+        # a memory file that is binary or too large is still left out, as before (review 1)
+        (app / "CLAUDE.local.md").write_bytes(b"- bin\0ary\n")
+        (memory / "big.md").write_text("x" * 1_000_001)
+        self.assertEqual(store.sync(), [])
+        self.assertFalse((store.records / sid / "CLAUDE.local.md").exists())
+        self.assertFalse((store.records / sid / AUTO_MEMORY / "big.md").exists())
 
     @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "chmod does not stop reads on Windows or for root")
     def test_a_folder_punk_cannot_read_is_left_as_it_is(self):
