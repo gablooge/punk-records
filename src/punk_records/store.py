@@ -35,8 +35,11 @@ from urllib.parse import urlparse
 from . import secrets
 from .discover import (
     AUTO_MEMORY,
+    DANGLING_LINK,
+    HELD,
     UNREADABLE,
     auto_memory_dir,
+    classify_link,
     followed_target,
     is_memory_path,
     local_path,
@@ -331,6 +334,13 @@ def _linked_folder(root: Path, rel: str, missing_only: bool = False, walked: boo
     chain += [(base.joinpath(*parts[:i]), "/".join(((head,) if auto else ()) + parts[:i]), True)
               for i in range(1, len(parts) + 1)]
     for folder, link, below in chain:
+        try:  # a file where a folder belongs, or a link to one (#80): writing below it would crash
+            if folder.exists() and not folder.is_dir():  # a link to nothing is #78's case, below
+                what = (f"a link to {os.path.realpath(folder)}, which is a file" if folder.is_symlink()
+                        else "a file")
+                return link, "skipped", f"{what}, not a folder; left as it is"
+        except OSError:  # defensive: unreadable_folder above has already listed a folder that
+            pass         # cannot be entered, where 3.9 would raise PermissionError here
         if not folder.is_symlink():
             continue
         try:
@@ -347,12 +357,13 @@ def _linked_folder(root: Path, rel: str, missing_only: bool = False, walked: boo
 
 
 def _skip_linked(root: Path, rel: str, sid: str, skipped: set[str], actions: list,
-                 outside: bool = True, shut: frozenset = frozenset()) -> bool:
+                 outside: bool = True, shut: dict | None = None) -> bool:
     """True if a folder on `rel`'s path is one restore must not touch (`_linked_folder`, or in
-    `shut`: folders scan could not list), listed the first time. With `outside` False, a folder
+    `shut`: what scan could not reach, with its note), listed the first time. With `outside` False, a folder
     leaving the satellite is left to the caller."""
+    shut = shut or {}
     listed = next((d for d in sorted(shut) if under(rel, (d,))), None)
-    linked = (listed, "skipped", UNREADABLE) if listed else _linked_folder(root, rel, walked=sid != GLOBAL_ID)
+    linked = (listed, "skipped", shut[listed]) if listed else _linked_folder(root, rel, walked=sid != GLOBAL_ID)
     if linked is None or (linked[1] == "blocked" and not outside):
         return False
     folder, kind, note = linked
@@ -778,8 +789,11 @@ class Store:
             dest = self.records / sid
             scanned = scan(root, kind, cfg)
             found, local_links = scanned.files, scanned.links
-            actions.extend(Action("skipped", sid, rel, why) for rel, why in scanned.warnings)
             synced = state["synced"].setdefault(sid, {})
+            # a link to a deleted file that was synced is deleted below: one row for it is enough
+            tracked = set(synced) | set(state["links"].get(sid, {}))
+            actions.extend(Action("skipped", sid, rel, why) for rel, why in scanned.warnings
+                           if not (why == DANGLING_LINK and rel in tracked))
             away = self._away(sid, root, set(synced) - set(found), set(state["links"].get(sid, {}))
                               - set(local_links), actions)
             for rel in found:
@@ -856,8 +870,9 @@ class Store:
         behind one that cannot be read (#81). They are not here right now, not deleted, so save keeps
         them; the folder is listed once, by scan if it could not list it."""
         away, listed = set(), set()
-        # folders scan could not list (#81); in HOME only scan knows which folders it lists
-        shut = {a.rel for a in actions if a.kind == "skipped" and a.sat == sid and a.note == UNREADABLE}
+        # folders scan could not list (#81), in HOME only scan knows which folders it lists, and
+        # links whose file cannot be reached (#84)
+        shut = {a.rel for a in actions if a.kind == "skipped" and a.sat == sid and a.note in HELD}
         for rel in sorted(gone | gone_links):
             if under(rel, shut):
                 away.add(rel)
@@ -910,7 +925,7 @@ class Store:
 
     def _restore_links(self, sid: str, root: Path, kind: str, cfg: dict, state: dict,
                        recfiles: list[str], *, force: bool, prune: bool, dry_run: bool,
-                       skipped: set[str], dup: frozenset = frozenset(), shut: frozenset = frozenset()
+                       skipped: set[str], dup: frozenset = frozenset(), shut: dict | None = None
                        ) -> list[Action]:
         """Recreate the store's symlinked memories locally, never clobbering local changes."""
         actions = []
@@ -1004,12 +1019,24 @@ class Store:
             kind = self._kind(sid)
             synced = state["synced"].setdefault(sid, {})
             recfiles = _files_under(self.records / sid)
-            dup = shut = frozenset()
+            dup = frozenset()
+            # a symlinked memory whose file cannot be reached here is left alone (#84): only links
+            # need a look, so no walk; in HOME scan also names the folders it could not list
+            shut = {}
+            for rel in set(recfiles) | set(synced) | set(state["links"].get(sid, {})) | set(self._links(sid)):
+                try:
+                    full = local_path(root, rel)
+                    if full.is_symlink():
+                        why = classify_link(root, full, kind, cfg)[2]
+                        if why in HELD:
+                            shut[rel] = why
+                except OSError:  # PermissionError on 3.9 behind a folder that cannot be read
+                    pass
             if kind == "global":  # never write through a linked folder that duplicates another (#63)
                 scanned = scan(root, kind, cfg)
                 dup = scanned.duplicate_links
                 # in HOME only scan knows which folders it lists (#81): restore leaves those alone too
-                shut = frozenset(rel for rel, why in scanned.warnings if why == UNREADABLE)
+                shut.update((rel, why) for rel, why in scanned.warnings if why in HELD)
                 for rel in [r for r in recfiles if under(r, dup)]:
                     recfiles.remove(rel)
                     if not dry_run:

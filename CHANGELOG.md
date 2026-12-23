@@ -23,10 +23,21 @@
   on Python 3.9, and newer Pythons no longer read it as empty: `punk save` used to take its files as
   deleted, so other machines lost them. Now save keeps them in the store, restore writes nothing
   there, and the folder is listed once as skipped. This covers `~/.claude` (or `CLAUDE_CONFIG_DIR`),
-  any folder under it or in a project, a folder link into such a folder, and the folders above a
-  project's auto memory (a file link into one is not covered yet). A folder punk only passes through needs no listing, so a `711` `/home` changes
+  any folder under it or in a project, a link into such a folder, and the folders above a project's
+  auto memory. A folder punk only passes through needs no listing, so a `711` `/home` changes
   nothing, and a project folder punk cannot read that holds no synced memories (a database volume)
   is not reported (#81)
+- A file, or a link to a file, where punk expects a folder (`~/.claude`, `CLAUDE_CONFIG_DIR`, or a
+  folder above a project's auto memory) no longer crashes `punk restore` and `punk sync` with "File
+  exists" or "Not a directory", and `punk save` no longer takes everything behind it as deleted, which
+  made `restore --prune` delete it on other machines. Now the folder is listed once as skipped, save
+  keeps the store's copies, and restore writes nothing there and restores the rest (#80)
+- A memory linked to a file punk cannot reach here (in a folder it cannot read, in one not here such
+  as dotfiles not checked out yet, or a symlink loop) is no longer read as deleted: save used to
+  remove its record, so `restore --prune` deleted it on other machines. Now it is listed once as
+  skipped, save keeps the record, and restore, `--force` and `--prune` included, leaves the link as
+  it is, in HOME and in projects. A link whose file was deleted from a folder that is here is still
+  deleted with it, and a link removed here is removed from the store, as before (#84)
 
 ## 0.8.1 - 2026-12-18
 

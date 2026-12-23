@@ -16,7 +16,17 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from punk_records import cli, secrets  # noqa: E402
-from punk_records.discover import AUTO_MEMORY, UNREADABLE, auto_memory_dir, discover, is_memory_path, scan  # noqa: E402
+from punk_records.discover import (  # noqa: E402
+    AUTO_MEMORY,
+    DANGLING_LINK,
+    MISSING_LINK,
+    UNREADABLE,
+    UNREADABLE_LINK,
+    auto_memory_dir,
+    discover,
+    is_memory_path,
+    scan,
+)
 from punk_records.mcp import handle  # noqa: E402
 from punk_records.store import NeedsAttention, PunkError, Store, normalize_remote  # noqa: E402
 
@@ -1110,6 +1120,177 @@ class TestSync(Base):
         shutil.move(str(self.tmp / "drive2"), str(self.tmp / "drive2-away"))
         self.assertEqual([(a.kind, a.rel) for a in store.save()], [("skipped", ".claude/skills")])
         self.assertIn("global/.claude/skills/d.md", records())
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_a_file_where_a_folder_belongs_is_left_as_it_is(self):
+        """#80: ~/.claude (or a folder above auto memory, or CLAUDE_CONFIG_DIR) that is a file, or a
+        link to one, crashed restore and sync, and save took everything behind it as deleted, so
+        `restore --prune` on other machines deleted their copies. Now that folder is listed once as
+        skipped: save keeps the store's copies and restore writes nothing there."""
+        home = Path(os.environ["HOME"])
+        claude = home / ".claude"
+        (claude / "agents").mkdir(parents=True)
+        (claude / "CLAUDE.md").write_text("- mine\n")
+        (claude / "agents/a.md").write_text("- a\n")
+        os.symlink("a.md", claude / "agents/alias.md")
+        app = self.project("app")
+        (app / "CLAUDE.md").write_text("- app\n")
+        memory = auto_memory_dir(app)
+        memory.mkdir(parents=True)
+        (memory / "MEMORY.md").write_text("- auto\n")
+        store = Store(self.tmp / "store")
+        store.init(machine="a")
+        sid = store.track(app)
+        store.sync()
+
+        def records():
+            return sorted(p.relative_to(store.records).as_posix() for p in store.records.rglob("*.md"))
+        before, synced, links = records(), store.load_state()["synced"], store._links("global")
+        self.assertEqual(len(before), 4)
+        afile, outfile = home / "afile", self.tmp / "outfile"
+        afile.write_text("x\n")
+        outfile.write_text("x\n")
+        away = self.tmp / "away"
+
+        def put(folder, what):  # replace `folder` with a file, or a link to one
+            shutil.move(str(folder), str(away))
+            if what == "file":
+                folder.write_text("x\n")
+            else:
+                folder.symlink_to(what)
+
+        def back(folder):
+            folder.unlink()
+            shutil.move(str(away), str(folder))
+
+        def rows(actions):
+            self.assertTrue(all(a.note.endswith("not a folder; left as it is") for a in actions), actions)
+            return sorted((a.kind, a.sat, a.rel) for a in actions)
+        both = sorted([("skipped", "global", ".claude"), ("skipped", sid, AUTO_MEMORY)])
+        cases = [  # (folder, replaced by, rows)
+            (claude, afile, both),  # a link to a file inside HOME
+            (claude, outfile, both),  # and outside it: not "blocked", nothing to write through
+            (claude, "file", both),
+            (claude / "projects", afile, [("skipped", sid, AUTO_MEMORY)]),  # above auto memory
+        ]
+        for folder, what, expected in cases:
+            with self.subTest(folder=folder.name, what=str(what)):
+                put(folder, what)
+                try:
+                    self.assertEqual(rows(store.sync()), expected)
+                    self.assertEqual(records(), before)
+                    self.assertEqual(store._links("global"), links)
+                    self.assertEqual(store.load_state()["synced"], synced)
+                    # never synced here: restore, --force and --prune included, writes nothing there
+                    state = store.load_state()
+                    state["synced"], state["links"] = {}, {}
+                    store.save_state(state)
+                    (app / "CLAUDE.md").unlink()
+                    for kw in ({}, {"force": True}, {"force": True, "prune": True}):
+                        actions = store.restore(**kw)
+                        self.assertEqual(rows([a for a in actions if a.kind == "skipped"]), expected)
+                        self.assertEqual([(a.kind, a.rel) for a in actions if a.kind != "skipped"],
+                                         [("add", "CLAUDE.md")] if not kw else [])
+                    self.assertEqual((app / "CLAUDE.md").read_text(), "- app\n")  # the rest is restored
+                    self.assertTrue(afile.read_text() == outfile.read_text() == "x\n")
+                finally:
+                    back(folder)
+                store.sync()
+                self.assertEqual(store.sync(), [])  # a folder again: nothing to do
+                self.assertEqual(records(), before)
+        # CLAUDE_CONFIG_DIR moves auto memory; a link to a file there is the same
+        cfg = home / "cfg"
+        cfg.symlink_to(afile)
+        with unittest.mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(cfg)}):
+            self.assertEqual(rows(store.sync()), [("skipped", sid, AUTO_MEMORY)])
+            self.assertEqual(records(), before)
+        # in a project too: its .claude a file, on a synced machine and a fresh one (review 1)
+        (app / ".claude/agents").mkdir(parents=True)
+        (app / ".claude/agents/r.md").write_text("- r\n")
+        store.sync()
+        before = records()
+        self.assertIn(f"{sid}/.claude/agents/r.md", before)
+        put(app / ".claude", "file")
+        self.assertEqual(rows(store.sync()), [("skipped", sid, ".claude")])
+        self.assertEqual(records(), before)
+        state = store.load_state()
+        state["synced"], state["links"] = {}, {}
+        store.save_state(state)
+        self.assertEqual(rows(store.restore(force=True, prune=True)), [("skipped", sid, ".claude")])
+        back(app / ".claude")
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_a_link_to_a_file_not_reachable_here_is_left_as_it_is(self):
+        """#84: a memory linked to a file in a folder punk cannot read, or to one not here (dotfiles
+        not checked out, a loop), was read as a broken link: save deleted its record, so `restore
+        --prune` deleted it on other machines. Now it is listed once as skipped, save keeps the
+        record and restore, --force and --prune included, leaves the link alone."""
+        home = Path(os.environ["HOME"])
+        claude, dots = home / ".claude", home / "dots/c"
+        claude.mkdir()
+        dots.mkdir(parents=True)
+        (claude / "CLAUDE.md").write_text("- mine\n")
+        (dots / "napkin.md").write_text("- stow\n")
+        (claude / "napkin.md").symlink_to(dots / "napkin.md")  # a stow-style link to a file
+        store = Store(self.tmp / "store")
+        store.init(machine="a")
+        store.sync()
+
+        def records():
+            return sorted(p.relative_to(store.records).as_posix() for p in store.records.rglob("*.md"))
+        before, synced = records(), store.load_state()["synced"]
+        self.assertEqual(before, ["global/.claude/CLAUDE.md", "global/.claude/napkin.md"])
+        loop = home / "loop"
+        loop.symlink_to(home / "loop2")
+        (home / "loop2").symlink_to(loop)
+
+        def away(how):
+            if how == "locked":
+                dots.chmod(0)
+                return lambda: dots.chmod(0o755)
+            if how == "missing":
+                shutil.move(str(dots), str(self.tmp / "c"))
+                return lambda: shutil.move(str(self.tmp / "c"), str(dots))
+            (claude / "napkin.md").unlink()
+            (claude / "napkin.md").symlink_to(loop)
+
+            def undo():
+                (claude / "napkin.md").unlink()
+                (claude / "napkin.md").symlink_to(dots / "napkin.md")
+            return undo
+        hows = [("missing", MISSING_LINK), ("loop", MISSING_LINK)]
+        if os.geteuid() != 0:  # chmod does not stop root
+            hows.append(("locked", UNREADABLE_LINK))
+        for how, note in hows:
+            with self.subTest(how=how):
+                undo = away(how)
+                try:
+                    row = [("skipped", ".claude/napkin.md", note)]
+                    self.assertEqual([(a.kind, a.rel, a.note) for a in store.sync()], row)
+                    self.assertEqual(records(), before)
+                    self.assertEqual(store.load_state()["synced"], synced)
+                    self.assertEqual([(a.kind, a.rel, a.note) for a in store.save()], row)
+                    for kw in ({}, {"force": True, "prune": True}):  # restore leaves the link alone
+                        self.assertEqual([(a.kind, a.rel, a.note) for a in store.restore(**kw)], row)
+                        self.assertTrue((claude / "napkin.md").is_symlink())
+                    # another machine removed it: --prune still leaves the link alone
+                    store.git("rm", "-q", "records/global/.claude/napkin.md")
+                    store.git("commit", "-qm", "gone elsewhere")
+                    store.restore(prune=True)
+                    self.assertTrue((claude / "napkin.md").is_symlink())
+                    store.git("revert", "--no-edit", "HEAD")
+                finally:
+                    undo()
+                self.assertEqual(store.sync(), [])  # reachable again: nothing to do
+                self.assertEqual((claude / "napkin.md").read_text(), "- stow\n")
+                self.assertEqual(records(), before)
+        # its file deleted on purpose, its folder here: deleted from the store as for any memory,
+        # with no skipped row alongside (review 1)
+        (dots / "napkin.md").unlink()
+        self.assertEqual([(a.kind, a.rel) for a in store.sync()], [("delete", ".claude/napkin.md")])
+        self.assertEqual(records(), ["global/.claude/CLAUDE.md"])
+        self.assertEqual([(a.kind, a.rel, a.note) for a in store.sync()],  # untracked now: named
+                         [("skipped", ".claude/napkin.md", DANGLING_LINK)])
 
     @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "chmod does not stop reads on Windows or for root")
     def test_a_folder_punk_cannot_read_is_left_as_it_is(self):
@@ -2241,6 +2422,41 @@ class TestSymlinks(Base):
         b.sync()
         return a, pa, b, pb, sid
 
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_a_link_between_memories_follows_its_file_and_a_project_link_is_left_alone(self):
+        """#85 review 1: a link to a memory deleted here is deleted with it, on every machine, not kept
+        dangling; and in a project, restore leaves a link it cannot follow alone, as in HOME."""
+        a, pa, b, pb, sid = self.remote_pair()
+        os.symlink("CLAUDE.md", pa / "AGENTS.md")
+        a.sync()
+        b.sync()
+        self.assertTrue((pb / "AGENTS.md").is_symlink())
+        (pa / "CLAUDE.md").unlink()  # AGENTS.md now dangles: the memory and its link are gone
+        self.assertEqual(sorted((x.kind, x.rel) for x in a.sync()), [("delete", "AGENTS.md"), ("delete", "CLAUDE.md")])
+        self.assertEqual(a._links(sid), {})
+        b.sync()
+        b.restore(prune=True)
+        self.assertFalse(os.path.lexists(pb / "CLAUDE.md"))
+        self.assertFalse(os.path.lexists(pb / "AGENTS.md"))
+        # a project file linked into a folder not here (a vendored folder not fetched yet; an empty
+        # submodule folder reads as deleted, as on main): held, and
+        # restore, --force and --prune included, leaves the link alone while A edits the file
+        (pa / "CLAUDE.md").write_text("- back\n")
+        a.sync()
+        b.sync()
+        (pb / "CLAUDE.md").unlink()
+        os.symlink("docs/CLAUDE.md", pb / "CLAUDE.md")
+        # AGENTS.md, back on A with its file, leads there too
+        row = [("skipped", "AGENTS.md", MISSING_LINK), ("skipped", "CLAUDE.md", MISSING_LINK)]
+        self.assertEqual([(x.kind, x.rel, x.note) for x in b.sync()], row)
+        (pa / "CLAUDE.md").write_text("- edited on a\n")
+        a.sync()
+        self.assertEqual([(x.kind, x.rel, x.note) for x in b.sync()], row)
+        self.assertEqual([(x.kind, x.rel, x.note) for x in b.restore(force=True, prune=True)], row)
+        self.assertTrue((pb / "CLAUDE.md").is_symlink())
+        self.assertEqual(os.readlink(pb / "CLAUDE.md"), "docs/CLAUDE.md")
+        self.assertEqual((b.records / sid / "CLAUDE.md").read_text(), "- edited on a\n")
+
     def test_scan_classifies_links(self):
         p = self.project("app")
         (p / "CLAUDE.md").write_text("rules\n")
@@ -2262,7 +2478,7 @@ class TestSymlinks(Base):
         self.assertEqual(sorted(why), ["AGENT.md", "CLAUDE.local.md", "napkin.md"])
         self.assertIn("outside", why["napkin.md"])
         self.assertIn("not a memory file", why["AGENT.md"])
-        self.assertIn("broken", why["CLAUDE.local.md"])
+        self.assertEqual(why["CLAUDE.local.md"], DANGLING_LINK)  # its file was deleted (#84)
 
     def test_link_recorded_and_recreated(self):
         a, pa, b, pb, sid = self.remote_pair()
