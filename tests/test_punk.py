@@ -1431,6 +1431,36 @@ class TestSync(Base):
         self.assertIn(("update", sid, "AGENTS.md", "replaced local symlink"), rows(store.restore([sid], force=True)))
         self.assertEqual((app / "AGENTS.md").read_text(), "- agents\n")
         self.assertEqual(os.readlink(app / "GEMINI.md"), "CLAUDE.md")
+        # an existing link the store moves needs its folder, not its target, to be writable; and a
+        # local file a link replaces needs its .punk-bak to be writable (review 2)
+        (app / "AGENT.md").write_text("- agent, here\n")
+        meta = json.loads((store.root / f"satellites/{sid}.json").read_text())
+        meta["links"].update({"GEMINI.md": "AGENTS.md", "AGENT.md": "CLAUDE.md"})
+        (store.root / f"satellites/{sid}.json").write_text(json.dumps(meta, indent=2) + "\n")
+        commit({}, message="links moved on b")
+        (app / "AGENT.md.punk-bak").write_text("- an older copy\n")
+        (app / "AGENT.md.punk-bak").chmod(0o444)
+        app.chmod(0o555)
+        try:
+            for dry in (True, False):
+                self.assertIn(("skipped", sid, "GEMINI.md", UNWRITABLE),
+                              rows(store.restore([sid], force=True, dry_run=dry)))
+        finally:
+            app.chmod(0o755)
+        self.assertEqual(os.readlink(app / "GEMINI.md"), "CLAUDE.md")
+        try:
+            for dry in (True, False):
+                got = rows(store.restore([sid], force=True, dry_run=dry))
+                self.assertIn(("skipped", sid, "AGENT.md", UNWRITABLE), got)
+                self.assertIn(("update", sid, "GEMINI.md", "symlink -> AGENTS.md"), got)
+        finally:
+            (app / "AGENT.md.punk-bak").chmod(0o644)
+        self.assertEqual((app / "AGENT.md").read_text(), "- agent, here\n")
+        self.assertIn(("update", sid, "AGENT.md", "symlink -> CLAUDE.md; local copy kept as AGENT.md.punk-bak"),
+                      rows(store.restore([sid], force=True)))
+        self.assertEqual(os.readlink(app / "GEMINI.md"), "AGENTS.md")
+        self.assertEqual(os.readlink(app / "AGENT.md"), "CLAUDE.md")
+        self.assertEqual((app / "AGENT.md.punk-bak").read_text(), "- agent, here\n")
 
     @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "root, and folders on Windows, ignore chmod")
     def test_a_write_the_permission_check_misses_is_still_left_as_it_is(self):
