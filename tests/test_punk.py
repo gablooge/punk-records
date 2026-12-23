@@ -1,5 +1,7 @@
 import contextlib
+import copy
 import functools
+import hashlib
 import io
 import json
 import os
@@ -21,6 +23,7 @@ from punk_records.discover import (  # noqa: E402
     DANGLING_LINK,
     MISSING_LINK,
     UNREADABLE,
+    UNREADABLE_FILE,
     UNREADABLE_LINK,
     auto_memory_dir,
     discover,
@@ -1291,6 +1294,107 @@ class TestSync(Base):
         self.assertEqual(records(), ["global/.claude/CLAUDE.md"])
         self.assertEqual([(a.kind, a.rel, a.note) for a in store.sync()],  # untracked now: named
                          [("skipped", ".claude/napkin.md", DANGLING_LINK)])
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "chmod does not stop reads on Windows or for root")
+    def test_a_file_punk_cannot_read_is_left_as_it_is(self):
+        """#86: a memory file punk cannot open (chmod 000, another owner) was read as binary, so save
+        took it as deleted and `restore --prune` deleted it on other machines; in a project `status`
+        and `restore` crashed reading it. Now it is listed once as skipped, save keeps its record, and
+        restore, --force and --prune included, leaves it as it is until it can be read again."""
+        home = Path(os.environ["HOME"])
+        claude, dots = home / ".claude", home / "dots"
+        claude.mkdir()
+        dots.mkdir()
+        (claude / "CLAUDE.md").write_text("- mine\n")
+        (dots / "napkin.md").write_text("- stow\n")
+        (claude / "napkin.md").symlink_to(dots / "napkin.md")  # a followed link to a file
+        app = self.project("app")
+        (app / "CLAUDE.md").write_text("- app\n")
+        os.symlink("CLAUDE.md", app / "AGENTS.md")  # a link between memories
+        (app / ".claude/agents").mkdir(parents=True)
+        (app / ".claude/agents/r.md").write_text("- r\n")
+        memory = auto_memory_dir(app)
+        memory.mkdir(parents=True)
+        (memory / "MEMORY.md").write_text("- auto\n")
+        store = Store(self.tmp / "store")
+        store.init(machine="a")
+        sid = store.track(app)
+        store.sync()
+
+        def records():
+            return {p.relative_to(store.records).as_posix(): p.read_text() for p in store.records.rglob("*.md")}
+        before, synced = records(), store.load_state()["synced"]
+        links = {s: store._links(s) for s in ("global", sid)}
+        self.assertEqual(len(before), 5)  # and AGENTS.md as a link record
+        self.assertEqual(links[sid], {"AGENTS.md": "CLAUDE.md"})
+        locked = [claude / "CLAUDE.md", dots / "napkin.md", app / "CLAUDE.md", app / ".claude/agents/r.md",
+                  memory / "MEMORY.md"]
+        rows = sorted([("skipped", "global", ".claude/CLAUDE.md"), ("skipped", "global", ".claude/napkin.md"),
+                       ("skipped", sid, "CLAUDE.md"), ("skipped", sid, "AGENTS.md"),
+                       ("skipped", sid, ".claude/agents/r.md"), ("skipped", sid, f"{AUTO_MEMORY}/MEMORY.md")])
+
+        def seen(actions):
+            self.assertTrue(all(a.note == UNREADABLE_FILE for a in actions), actions)
+            return sorted((a.kind, a.sat, a.rel) for a in actions)
+
+        def commit(edits, message):  # as another machine would
+            for rel, text in edits.items():
+                (store.records / rel).write_text(text)
+            store.git("add", "-A")
+            store.git("commit", "-qm", message)
+        for f in locked:
+            f.chmod(0)
+        try:
+            self.assertEqual(seen(store.sync()), rows)
+            self.assertEqual(records(), before)
+            self.assertEqual({s: store._links(s) for s in links}, links)
+            self.assertEqual(store.load_state()["synced"], synced)
+            # edited elsewhere: restore, --force and --prune included, writes nothing over them
+            commit({"global/.claude/CLAUDE.md": "- mine, b\n", f"{sid}/CLAUDE.md": "- app, b\n",
+                    f"{sid}/{AUTO_MEMORY}/MEMORY.md": "- auto, b\n"}, "edited on b")
+            for kw in ({}, {"force": True, "prune": True}):
+                self.assertEqual(seen(store.restore(**kw)), rows)
+            store.git("rm", "-q", f"records/{sid}/.claude/agents/r.md")  # and removed elsewhere
+            store.git("commit", "-qm", "gone on b")
+            self.assertEqual(seen(store.restore(prune=True)), rows)
+            store.git("revert", "--no-edit", "HEAD")
+            # a machine that never synced: the same
+            state = store.load_state()
+            fresh = copy.deepcopy(state)
+            state["synced"], state["links"] = {}, {}
+            store.save_state(state)
+            self.assertEqual(seen(store.restore(force=True, prune=True)), rows)
+            store.save_state(fresh)
+        finally:
+            for f in locked:
+                f.chmod(0o644)
+        for f, text in ((claude / "CLAUDE.md", "- mine\n"), (dots / "napkin.md", "- stow\n"),
+                        (app / "CLAUDE.md", "- app\n"), (app / ".claude/agents/r.md", "- r\n"),
+                        (memory / "MEMORY.md", "- auto\n")):
+            self.assertEqual(f.read_text(), text, f)  # untouched
+        self.assertTrue((app / "AGENTS.md").is_symlink())
+        self.assertTrue((claude / "napkin.md").is_symlink())
+        # readable again: the edits from elsewhere arrive, and then nothing is left to do
+        self.assertEqual(sorted((a.kind, a.sat, a.rel) for a in store.sync()),
+                         sorted([("update", "global", ".claude/CLAUDE.md"), ("update", sid, "CLAUDE.md"),
+                                 ("update", sid, f"{AUTO_MEMORY}/MEMORY.md")]))
+        self.assertEqual((app / "CLAUDE.md").read_text(), "- app, b\n")
+        self.assertEqual(store.sync(), [])
+        # write_memory refuses over a file punk cannot read, and says why (review 1)
+        base = hashlib.sha256((store.records / sid / "CLAUDE.md").read_bytes()).hexdigest()
+        (app / "CLAUDE.md").chmod(0)
+        try:
+            with self.assertRaisesRegex(PunkError, "cannot read here; left as it is; nothing written"):
+                store.write(sid, "CLAUDE.md", "- new\n", base)
+        finally:
+            (app / "CLAUDE.md").chmod(0o644)
+        self.assertEqual((store.records / sid / "CLAUDE.md").read_text(), "- app, b\n")
+        # a memory file that is binary or too large is still left out, as before (review 1)
+        (app / "CLAUDE.local.md").write_bytes(b"- bin\0ary\n")
+        (memory / "big.md").write_text("x" * 1_000_001)
+        self.assertEqual(store.sync(), [])
+        self.assertFalse((store.records / sid / "CLAUDE.local.md").exists())
+        self.assertFalse((store.records / sid / AUTO_MEMORY / "big.md").exists())
 
     @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "chmod does not stop reads on Windows or for root")
     def test_a_folder_punk_cannot_read_is_left_as_it_is(self):

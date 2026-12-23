@@ -38,6 +38,12 @@
   skipped, save keeps the record, and restore, `--force` and `--prune` included, leaves the link as
   it is, in HOME and in projects. A link whose file was deleted from a folder that is here is still
   deleted with it, and a link removed here is removed from the store, as before (#84)
+- A memory file punk cannot read (`chmod 000`, or owned by another user), or a link to one, is no
+  longer read as binary and so as deleted: save used to remove it from the store without a word, so
+  `restore --prune` deleted it on other machines, and in a project `punk status` and `punk restore`
+  crashed reading it. Now it is listed once as skipped, save keeps its record, and restore, `--force`
+  and `--prune` included, leaves it as it is; edits from other machines arrive once it can be read
+  again (#86)
 
 ## 0.8.1 - 2026-12-18
 

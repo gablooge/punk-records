@@ -38,12 +38,14 @@ from .discover import (
     DANGLING_LINK,
     HELD,
     UNREADABLE,
+    UNREADABLE_FILE,
     auto_memory_dir,
     classify_link,
     followed_target,
     is_memory_path,
     local_path,
     never_memory,
+    readable_file,
     scan,
     under,
     unreadable_folder,
@@ -1020,8 +1022,9 @@ class Store:
             synced = state["synced"].setdefault(sid, {})
             recfiles = _files_under(self.records / sid)
             dup = frozenset()
-            # a symlinked memory whose file cannot be reached here is left alone (#84): only links
-            # need a look, so no walk; in HOME scan also names the folders it could not list
+            # a symlinked memory whose file cannot be reached here (#84), or a file punk cannot
+            # open (#86), is left alone: only those paths need a look, so no walk; in HOME scan
+            # also names the folders it could not list
             shut = {}
             for rel in set(recfiles) | set(synced) | set(state["links"].get(sid, {})) | set(self._links(sid)):
                 try:
@@ -1030,6 +1033,8 @@ class Store:
                         why = classify_link(root, full, kind, cfg)[2]
                         if why in HELD:
                             shut[rel] = why
+                    elif full.is_file() and not readable_file(full):
+                        shut[rel] = UNREADABLE_FILE
                 except OSError:  # PermissionError on 3.9 behind a folder that cannot be read
                     pass
             if kind == "global":  # never write through a linked folder that duplicates another (#63)
@@ -1429,7 +1434,10 @@ class Store:
             raise PunkError(f"{sid}/{rel} was removed since you read it; read it again")
         if current is not None and sha(current) != base_sha256:
             raise PunkError(f"{sid}/{rel} changed since you read it; read it again and redo the edit")
-        if local_root and any(a.rel == rel for a in self.save([sid], dry_run=True)):
+        row = next((a for a in self.save([sid], dry_run=True) if a.rel == rel), None) if local_root else None
+        if row is not None and row.kind == "skipped":  # held here (#86): `punk save` would not help
+            raise PunkError(f"{sid}/{rel}: {row.note}; nothing written")
+        if row is not None:
             raise PunkError(f"{sid}/{rel} has unsaved edits on this machine; run `punk save` (or append "
                             f"instead) so they are not overwritten")
         data = content.replace("\r\n", "\n")
