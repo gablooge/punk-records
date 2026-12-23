@@ -361,9 +361,9 @@ def _linked_folder(root: Path, rel: str, missing_only: bool = False, walked: boo
 
 def _cannot_write(path: Path, *, backup: bool = False) -> bool:
     """True if punk may not write `path` (#88): the file itself, or to create it, the nearest folder
-    above it that exists; with `backup`, also its folder, for the .punk-bak copy next to it."""
+    above it that exists; with `backup`, also the .punk-bak copy next to it, the same way."""
     try:
-        if backup and not os.access(path.parent, os.W_OK | os.X_OK):
+        if backup and _cannot_write(path.with_name(path.name + ".punk-bak")):
             return True
         if os.path.exists(path):
             return not os.access(path, os.W_OK)
@@ -1017,6 +1017,11 @@ class Store:
             backup = plain and not replaceable
             if backup:
                 note += f"; local copy kept as {Path(rel).name}.punk-bak"
+            # making the link replaces what is there, so its folder must be writable (#88)
+            if (_cannot_remove(dst) if exists else _cannot_write(dst)) or \
+                    (backup and _cannot_write(dst.with_name(dst.name + ".punk-bak"))):
+                actions.append(Action("skipped", sid, rel, UNWRITABLE))
+                continue
             actions.append(Action("update" if exists else "add", sid, rel, note))
             if dry_run:
                 continue
@@ -1024,6 +1029,9 @@ class Store:
                 if backup:
                     shutil.copy2(dst, dst.with_name(dst.name + ".punk-bak"))
                 _make_link(root, rel, rec)
+            except PermissionError:  # what os.access did not see (an ACL, a flag)
+                actions[-1] = Action("skipped", sid, rel, UNWRITABLE)
+                continue
             except OSError as e:
                 actions[-1] = Action("blocked", sid, rel, f"could not create symlink: {e}")
                 continue
@@ -1104,10 +1112,15 @@ class Store:
                     if not dry_run:
                         if not _inside(root, rel):
                             raise PunkError(f"refusing to write outside {root}: {rel}")
+                        target = os.readlink(dst)
                         try:
                             dst.unlink()
                             dst.write_bytes(rdata)
                         except PermissionError:  # what os.access did not see (an ACL, a flag)
+                            # removed, then not written (past os.access only): put it back.
+                            # Defensive: a chmod cannot make unlink work and the write fail
+                            if not os.path.lexists(dst):
+                                os.symlink(target, dst)
                             actions[-1] = Action("skipped", sid, rel, UNWRITABLE)
                             continue
                         synced[rel] = {"local": rec, "record": rec}
