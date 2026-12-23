@@ -98,6 +98,9 @@ MISSING_LINK = "a link into a folder that is not here (or a loop); left as it is
 # a memory file punk cannot open (chmod 000, another owner), or a link to one: not deleted either (#86)
 UNREADABLE_FILE = "a file punk cannot read here; left as it is"
 HELD = frozenset({UNREADABLE, UNREADABLE_LINK, MISSING_LINK, UNREADABLE_FILE})
+# a memory file punk can read but not write (chmod 444, another owner), or a folder it cannot write
+# into: restore leaves it, and restores the rest (#88). Save reads it as usual.
+UNWRITABLE = "a file punk cannot write here; left as it is"
 # a link whose file was deleted from a folder that is here: the file is gone, so the link is too, as
 # for any deleted memory (#85 review 1). Save drops it from the store and lists nothing then.
 DANGLING_LINK = "a link to a file that was deleted; skipped"

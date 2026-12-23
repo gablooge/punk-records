@@ -25,6 +25,7 @@ from punk_records.discover import (  # noqa: E402
     UNREADABLE,
     UNREADABLE_FILE,
     UNREADABLE_LINK,
+    UNWRITABLE,
     auto_memory_dir,
     discover,
     is_memory_path,
@@ -1294,6 +1295,217 @@ class TestSync(Base):
         self.assertEqual(records(), ["global/.claude/CLAUDE.md"])
         self.assertEqual([(a.kind, a.rel, a.note) for a in store.sync()],  # untracked now: named
                          [("skipped", ".claude/napkin.md", DANGLING_LINK)])
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "root, and folders on Windows, ignore chmod")
+    def test_a_file_punk_cannot_write_is_left_as_it_is(self):
+        """#88: a memory file punk can read but not write (chmod 444, another owner), or a folder it
+        cannot write into, crashed `sync` and `restore --force` with PermissionError when another
+        machine had edited it, and nothing after it was restored. Now it is listed once as skipped,
+        the rest is restored, and the edit arrives once it can be written."""
+        home = Path(os.environ["HOME"])
+        claude = home / ".claude"
+        (claude / "agents").mkdir(parents=True)
+        (claude / "CLAUDE.md").write_text("- mine\n")
+        (claude / "napkin.md").write_text("- two\n")
+        (claude / "agents/a.md").write_text("- a\n")
+        os.symlink("a.md", claude / "agents/alias.md")
+        app = self.project("app")
+        (app / "CLAUDE.md").write_text("- app\n")
+        memory = auto_memory_dir(app)
+        memory.mkdir(parents=True)
+        (memory / "MEMORY.md").write_text("- auto\n")
+        store = Store(self.tmp / "store")
+        store.init(machine="a")
+        sid = store.track(app)
+        store.sync()
+
+        def commit(edits, removed=(), message="edited on b"):  # as another machine would
+            for rel, text in edits.items():
+                (store.records / rel).parent.mkdir(parents=True, exist_ok=True)
+                (store.records / rel).write_text(text)
+            for rel in removed:
+                store.git("rm", "-q", f"records/{rel}")
+            store.git("add", "-A")
+            store.git("commit", "-qm", message)
+
+        def rows(actions):
+            return sorted((a.kind, a.sat, a.rel, a.note) for a in actions)
+
+        def skipped(*paths):
+            return [("skipped", sat, rel, UNWRITABLE) for sat, rel in paths]
+        commit({"global/.claude/CLAUDE.md": "- mine, b\n", "global/.claude/napkin.md": "- two, b\n",
+                f"{sid}/CLAUDE.md": "- app, b\n", f"{sid}/{AUTO_MEMORY}/MEMORY.md": "- auto, b\n",
+                "global/.claude/agents/new.md": "- new\n"})
+        locked = [claude / "CLAUDE.md", app / "CLAUDE.md", memory / "MEMORY.md"]
+        for f in locked:
+            f.chmod(0o444)
+        (claude / "agents").chmod(0o555)  # a folder punk cannot write into: new.md cannot be made
+        try:
+            expected = sorted(skipped(("global", ".claude/CLAUDE.md"), ("global", ".claude/agents/new.md"),
+                                      (sid, "CLAUDE.md"), (sid, f"{AUTO_MEMORY}/MEMORY.md"))
+                              + [("update", "global", ".claude/napkin.md", "")])
+            self.assertEqual(rows(store.restore(dry_run=True)), expected)  # status shows it too
+            self.assertEqual(rows(store.sync()), expected)
+            self.assertEqual((claude / "napkin.md").read_text(), "- two, b\n")  # the rest is restored
+            self.assertEqual(rows(store.restore(force=True)), sorted(e for e in expected if e[0] == "skipped"))
+            # removed elsewhere: --prune cannot delete in that folder either, file or link
+            commit({}, removed=["global/.claude/agents/a.md"], message="gone on b")
+            links = json.loads((store.root / "satellites/global.json").read_text())
+            del links["links"][".claude/agents/alias.md"]
+            (store.root / "satellites/global.json").write_text(json.dumps(links, indent=2) + "\n")
+            commit({}, message="link gone on b")
+            for dry in (True, False):  # status says so too
+                pruned = rows(store.restore(prune=True, dry_run=dry))
+                for rel in (".claude/agents/a.md", ".claude/agents/alias.md"):
+                    self.assertIn(("skipped", "global", rel, UNWRITABLE), pruned)
+            self.assertTrue((claude / "agents/a.md").is_file())
+            self.assertTrue((claude / "agents/alias.md").is_symlink())
+        finally:
+            (claude / "agents").chmod(0o755)
+            for f in locked:
+                f.chmod(0o644)
+        for f, text in ((claude / "CLAUDE.md", "- mine\n"), (app / "CLAUDE.md", "- app\n"),
+                        (memory / "MEMORY.md", "- auto\n")):
+            self.assertEqual(f.read_text(), text, f)  # left as it was
+        # writable again: the edits arrive, the removals go with --prune, then nothing is left to do
+        store.restore(prune=True)
+        for f, text in ((claude / "CLAUDE.md", "- mine, b\n"), (app / "CLAUDE.md", "- app, b\n"),
+                        (memory / "MEMORY.md", "- auto, b\n"), (claude / "agents/new.md", "- new\n")):
+            self.assertEqual(f.read_text(), text, f)
+        self.assertFalse(os.path.lexists(claude / "agents/a.md"))
+        self.assertFalse(os.path.lexists(claude / "agents/alias.md"))
+        self.assertEqual(store.sync(), [])
+        # a local edit and an edit elsewhere, the file writable but not its folder: --force would
+        # keep a .punk-bak copy there, so it is left as it is too
+        (claude / "napkin.md").write_text("- two, here\n")
+        commit({"global/.claude/napkin.md": "- two, b again\n"})
+        claude.chmod(0o555)
+        try:
+            for dry in (True, False):
+                self.assertIn(("skipped", "global", ".claude/napkin.md", UNWRITABLE),
+                              rows(store.restore(force=True, dry_run=dry)))
+        finally:
+            claude.chmod(0o755)
+        self.assertEqual((claude / "napkin.md").read_text(), "- two, here\n")
+        self.assertFalse((claude / "napkin.md.punk-bak").exists())
+        # but a .punk-bak copy that is already there and writable can be written, folder or not, as
+        # on main; one that is there and read-only cannot, and status says so too (review 1)
+        (claude / "napkin.md.punk-bak").write_text("- old copy\n")
+        claude.chmod(0o555)
+        try:
+            self.assertIn(("update", "global", ".claude/napkin.md", "local copy kept as napkin.md.punk-bak"),
+                          rows(store.restore(force=True)))
+        finally:
+            claude.chmod(0o755)
+        self.assertEqual((claude / "napkin.md").read_text(), "- two, b again\n")
+        self.assertEqual((claude / "napkin.md.punk-bak").read_text(), "- two, here\n")
+        (claude / "napkin.md").write_text("- two, here again\n")
+        commit({"global/.claude/napkin.md": "- two, b once more\n"})
+        (claude / "napkin.md.punk-bak").chmod(0o444)
+        try:
+            for dry in (True, False):
+                self.assertIn(("skipped", "global", ".claude/napkin.md", UNWRITABLE),
+                              rows(store.restore(force=True, dry_run=dry)))
+        finally:
+            (claude / "napkin.md.punk-bak").chmod(0o644)
+        self.assertEqual((claude / "napkin.md").read_text(), "- two, here again\n")
+        # a local symlink where the store has a regular file, replaced by --force: not in a folder
+        # punk cannot write into (review 1)
+        os.symlink("CLAUDE.md", app / "AGENTS.md")
+        commit({f"{sid}/AGENTS.md": "- agents\n"})
+        # and a new symlinked memory from elsewhere, to be made in that folder
+        meta = json.loads((store.root / f"satellites/{sid}.json").read_text())
+        meta.setdefault("links", {})["GEMINI.md"] = "CLAUDE.md"
+        (store.root / f"satellites/{sid}.json").write_text(json.dumps(meta, indent=2) + "\n")
+        commit({}, message="a link on b")
+        app.chmod(0o555)
+        try:
+            for dry in (True, False):
+                got = rows(store.restore([sid], force=True, dry_run=dry))
+                self.assertIn(("skipped", sid, "AGENTS.md", UNWRITABLE), got)
+                self.assertIn(("skipped", sid, "GEMINI.md", UNWRITABLE), got)
+        finally:
+            app.chmod(0o755)
+        self.assertEqual(os.readlink(app / "AGENTS.md"), "CLAUDE.md")
+        self.assertFalse(os.path.lexists(app / "GEMINI.md"))
+        self.assertIn(("update", sid, "AGENTS.md", "replaced local symlink"), rows(store.restore([sid], force=True)))
+        self.assertEqual((app / "AGENTS.md").read_text(), "- agents\n")
+        self.assertEqual(os.readlink(app / "GEMINI.md"), "CLAUDE.md")
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "root, and folders on Windows, ignore chmod")
+    def test_a_write_the_permission_check_misses_is_still_left_as_it_is(self):
+        """#88 review 1: os.access can say yes where the write still fails (an ACL, an immutable flag,
+        a network filesystem). Each write and delete then gives the same skipped row, and a link that
+        --force was replacing is put back."""
+        home = Path(os.environ["HOME"])
+        claude = home / ".claude"
+        (claude / "agents").mkdir(parents=True)
+        (claude / "CLAUDE.md").write_text("- mine\n")
+        (claude / "agents/a.md").write_text("- a\n")
+        os.symlink("a.md", claude / "agents/alias.md")
+        app = self.project("app")
+        (app / "CLAUDE.md").write_text("- app\n")
+        store = Store(self.tmp / "store")
+        store.init(machine="a")
+        sid = store.track(app)
+        store.sync()
+
+        def commit(message):
+            store.git("add", "-A")
+            store.git("commit", "-qm", message)
+
+        def rows(actions):
+            return sorted((a.kind, a.sat, a.rel, a.note) for a in actions if a.kind != "update" or a.note)
+        blind = (unittest.mock.patch("punk_records.store._cannot_write", return_value=False),
+                 unittest.mock.patch("punk_records.store._cannot_remove", return_value=False))
+        # a write: the file read-only
+        (store.records / "global/.claude/CLAUDE.md").write_text("- mine, b\n")
+        commit("edited on b")
+        (claude / "CLAUDE.md").chmod(0o444)
+        try:
+            with blind[0], blind[1]:
+                self.assertEqual(rows(store.restore()), [("skipped", "global", ".claude/CLAUDE.md", UNWRITABLE)])
+        finally:
+            (claude / "CLAUDE.md").chmod(0o644)
+        self.assertEqual((claude / "CLAUDE.md").read_text(), "- mine\n")
+        # --prune, a file and a link: their folder read-only
+        store.git("rm", "-q", "records/global/.claude/agents/a.md")
+        links = json.loads((store.root / "satellites/global.json").read_text())
+        del links["links"][".claude/agents/alias.md"]
+        (store.root / "satellites/global.json").write_text(json.dumps(links, indent=2) + "\n")
+        commit("gone on b")
+        (claude / "agents").chmod(0o555)
+        try:
+            with blind[0], blind[1]:
+                self.assertEqual(rows(a for a in store.restore(prune=True) if a.rel.startswith(".claude/agents")),
+                                 [("skipped", "global", ".claude/agents/a.md", UNWRITABLE),
+                                  ("skipped", "global", ".claude/agents/alias.md", UNWRITABLE)])
+        finally:
+            (claude / "agents").chmod(0o755)
+        self.assertTrue((claude / "agents/a.md").is_file())
+        self.assertTrue((claude / "agents/alias.md").is_symlink())
+        # --force replacing a local symlink, and making a new link: the project folder read-only
+        os.symlink("CLAUDE.md", app / "AGENTS.md")
+        (store.records / sid / "AGENTS.md").write_text("- agents\n")
+        links = json.loads((store.root / f"satellites/{sid}.json").read_text())
+        links.setdefault("links", {})["GEMINI.md"] = "CLAUDE.md"
+        (store.root / f"satellites/{sid}.json").write_text(json.dumps(links, indent=2) + "\n")
+        commit("more on b")
+        app.chmod(0o555)
+        try:
+            with blind[0], blind[1]:
+                self.assertEqual(rows(store.restore([sid], force=True)),
+                                 [("skipped", sid, "AGENTS.md", UNWRITABLE), ("skipped", sid, "GEMINI.md", UNWRITABLE)])
+        finally:
+            app.chmod(0o755)
+        self.assertEqual(os.readlink(app / "AGENTS.md"), "CLAUDE.md")  # still the link
+        self.assertFalse(os.path.lexists(app / "GEMINI.md"))
+        # writable again: everything arrives
+        store.restore(force=True, prune=True)
+        self.assertEqual((claude / "CLAUDE.md").read_text(), "- mine, b\n")
+        self.assertFalse(os.path.lexists(claude / "agents/a.md"))
+        self.assertEqual((app / "AGENTS.md").read_text(), "- agents\n")
+        self.assertEqual(os.readlink(app / "GEMINI.md"), "CLAUDE.md")
 
     @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "chmod does not stop reads on Windows or for root")
     def test_a_file_punk_cannot_read_is_left_as_it_is(self):
