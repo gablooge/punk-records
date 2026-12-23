@@ -35,9 +35,11 @@ from urllib.parse import urlparse
 from . import secrets
 from .discover import (
     AUTO_MEMORY,
+    DANGLING_LINK,
     HELD,
     UNREADABLE,
     auto_memory_dir,
+    classify_link,
     followed_target,
     is_memory_path,
     local_path,
@@ -337,8 +339,8 @@ def _linked_folder(root: Path, rel: str, missing_only: bool = False, walked: boo
                 what = (f"a link to {os.path.realpath(folder)}, which is a file" if folder.is_symlink()
                         else "a file")
                 return link, "skipped", f"{what}, not a folder; left as it is"
-        except OSError:  # PermissionError on 3.9 above a folder that cannot be entered
-            pass
+        except OSError:  # defensive: unreadable_folder above has already listed a folder that
+            pass         # cannot be entered, where 3.9 would raise PermissionError here
         if not folder.is_symlink():
             continue
         try:
@@ -787,8 +789,11 @@ class Store:
             dest = self.records / sid
             scanned = scan(root, kind, cfg)
             found, local_links = scanned.files, scanned.links
-            actions.extend(Action("skipped", sid, rel, why) for rel, why in scanned.warnings)
             synced = state["synced"].setdefault(sid, {})
+            # a link to a deleted file that was synced is deleted below: one row for it is enough
+            tracked = set(synced) | set(state["links"].get(sid, {}))
+            actions.extend(Action("skipped", sid, rel, why) for rel, why in scanned.warnings
+                           if not (why == DANGLING_LINK and rel in tracked))
             away = self._away(sid, root, set(synced) - set(found), set(state["links"].get(sid, {}))
                               - set(local_links), actions)
             for rel in found:
@@ -1014,12 +1019,24 @@ class Store:
             kind = self._kind(sid)
             synced = state["synced"].setdefault(sid, {})
             recfiles = _files_under(self.records / sid)
-            dup, shut = frozenset(), {}
+            dup = frozenset()
+            # a symlinked memory whose file cannot be reached here is left alone (#84): only links
+            # need a look, so no walk; in HOME scan also names the folders it could not list
+            shut = {}
+            for rel in set(recfiles) | set(synced) | set(state["links"].get(sid, {})) | set(self._links(sid)):
+                try:
+                    full = local_path(root, rel)
+                    if full.is_symlink():
+                        why = classify_link(root, full, kind, cfg)[2]
+                        if why in HELD:
+                            shut[rel] = why
+                except OSError:  # PermissionError on 3.9 behind a folder that cannot be read
+                    pass
             if kind == "global":  # never write through a linked folder that duplicates another (#63)
                 scanned = scan(root, kind, cfg)
                 dup = scanned.duplicate_links
                 # in HOME only scan knows which folders it lists (#81): restore leaves those alone too
-                shut = {rel: why for rel, why in scanned.warnings if why in HELD}
+                shut.update((rel, why) for rel, why in scanned.warnings if why in HELD)
                 for rel in [r for r in recfiles if under(r, dup)]:
                     recfiles.remove(rel)
                     if not dry_run:

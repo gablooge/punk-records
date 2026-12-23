@@ -32,11 +32,12 @@
   exists" or "Not a directory", and `punk save` no longer takes everything behind it as deleted, which
   made `restore --prune` delete it on other machines. Now the folder is listed once as skipped, save
   keeps the store's copies, and restore writes nothing there and restores the rest (#80)
-- A memory linked to a file punk cannot reach here (in a folder it cannot read, not checked out yet,
-  or a symlink loop) is no longer read as deleted: save used to remove its record, so `restore
-  --prune` deleted it on other machines. Now it is listed once as skipped, save keeps the record, and
-  restore, `--force` and `--prune` included, leaves the link as it is. A link removed here is still
-  removed from the store as before (#84)
+- A memory linked to a file punk cannot reach here (in a folder it cannot read, in one not here such
+  as dotfiles not checked out yet, or a symlink loop) is no longer read as deleted: save used to
+  remove its record, so `restore --prune` deleted it on other machines. Now it is listed once as
+  skipped, save keeps the record, and restore, `--force` and `--prune` included, leaves the link as
+  it is, in HOME and in projects. A link whose file was deleted from a folder that is here is still
+  deleted with it, and a link removed here is removed from the store, as before (#84)
 
 ## 0.8.1 - 2026-12-18
 

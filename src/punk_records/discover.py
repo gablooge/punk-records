@@ -94,8 +94,11 @@ UNREADABLE = "a folder punk cannot read here; left as it is"
 # a symlinked memory whose file cannot be reached here is not a deletion either: save keeps its record
 # and restore leaves the link alone (#84)
 UNREADABLE_LINK = "a link into a folder punk cannot read here; left as it is"
-MISSING_LINK = "a link to a file that is not here; left as it is"
+MISSING_LINK = "a link into a folder that is not here (or a loop); left as it is"
 HELD = frozenset({UNREADABLE, UNREADABLE_LINK, MISSING_LINK})
+# a link whose file was deleted from a folder that is here: the file is gone, so the link is too, as
+# for any deleted memory (#85 review 1). Save drops it from the store and lists nothing then.
+DANGLING_LINK = "a link to a file that was deleted; skipped"
 
 
 def _tool_dotfile(parts: tuple[str, ...]) -> bool:
@@ -241,8 +244,14 @@ def classify_link(root: Path, full: Path, kind: str, config: dict | None = None
         target = full.resolve(strict=True)
     except PermissionError:  # its target is in a folder punk cannot read (#84)
         return None, None, UNREADABLE_LINK
-    except (OSError, RuntimeError):  # missing target, or a symlink loop (RuntimeError on 3.9)
+    except RuntimeError:  # a symlink loop on 3.9
         return None, None, MISSING_LINK
+    except OSError as e:
+        if e.errno != errno.ENOENT:  # a loop (ELOOP), or a file where a folder belongs (ENOTDIR)
+            return None, None, MISSING_LINK
+        # deleted from a folder that is here, or in a folder not here (dotfiles not checked out)?
+        folder = os.path.dirname(os.path.realpath(full))
+        return None, None, DANGLING_LINK if os.path.isdir(folder) else MISSING_LINK
     try:
         trel = target.relative_to(Path(root).resolve()).as_posix()
     except ValueError:
