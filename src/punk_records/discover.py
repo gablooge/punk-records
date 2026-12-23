@@ -95,7 +95,9 @@ UNREADABLE = "a folder punk cannot read here; left as it is"
 # and restore leaves the link alone (#84)
 UNREADABLE_LINK = "a link into a folder punk cannot read here; left as it is"
 MISSING_LINK = "a link into a folder that is not here (or a loop); left as it is"
-HELD = frozenset({UNREADABLE, UNREADABLE_LINK, MISSING_LINK})
+# a memory file punk cannot open (chmod 000, another owner), or a link to one: not deleted either (#86)
+UNREADABLE_FILE = "a file punk cannot read here; left as it is"
+HELD = frozenset({UNREADABLE, UNREADABLE_LINK, MISSING_LINK, UNREADABLE_FILE})
 # a link whose file was deleted from a folder that is here: the file is gone, so the link is too, as
 # for any deleted memory (#85 review 1). Save drops it from the store and lists nothing then.
 DANGLING_LINK = "a link to a file that was deleted; skipped"
@@ -187,13 +189,28 @@ def is_memory_path(rel: str, kind: str, config: dict | None = None) -> bool:
 
 
 def _is_text(path: Path) -> bool:
+    """True for a small text file. Raises PermissionError for one punk cannot open: that is not
+    binary, and its caller must not take it as gone (#86)."""
     try:
         if path.stat().st_size > MAX_BYTES:
             return False
         with path.open("rb") as fh:
             return b"\0" not in fh.read(8192)
+    except PermissionError:
+        raise
     except OSError:
         return False
+
+
+def readable_file(path: Path) -> bool:
+    """False only for a file punk is not allowed to open (#86)."""
+    try:
+        with open(path, "rb"):
+            return True
+    except PermissionError:
+        return False
+    except OSError:
+        return True
 
 
 def _static_prefix(pattern: str) -> str:
@@ -258,13 +275,16 @@ def classify_link(root: Path, full: Path, kind: str, config: dict | None = None
         return None, None, "symlink points outside the satellite; not followed"
     if not target.is_file():
         return None, None, "symlink does not point to a file; skipped"
-    if is_memory_path(trel, kind, config):
-        if not _is_text(target):
-            return None, None, f"symlink points to {trel}, which is binary or too large; skipped"
-        return "link", trel, ""
-    if kind != "global":
-        return None, None, f"symlink points to {trel}, which is not a memory file; skipped"
-    why = _followable(target, trel, full.name)
+    try:
+        if is_memory_path(trel, kind, config):
+            if not _is_text(target):
+                return None, None, f"symlink points to {trel}, which is binary or too large; skipped"
+            return "link", trel, ""
+        if kind != "global":
+            return None, None, f"symlink points to {trel}, which is not a memory file; skipped"
+        why = _followable(target, trel, full.name)
+    except PermissionError:  # a link to a file punk cannot open (#86)
+        return None, None, UNREADABLE_FILE
     return (None, None, why) if why else ("follow", trel, "")
 
 
@@ -298,13 +318,20 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
                 else:
                     warnings.add((rel, why))
             return
-        if full.is_file() and is_memory_path(rel, kind, config) and _is_text(full):
+        if full.is_file() and is_memory_path(rel, kind, config) and text(rel, full):
             found.add(rel)
         elif (full.is_file() and full.name not in QUIET_DOTFILES and _tool_dotfile(PurePosixPath(rel).parts)
               and TRASH not in rel.split("/")
               and any(fnmatch.fnmatch(rel, pat) for pat in _globs(kind, config))  # would sync otherwise
               and not any(fnmatch.fnmatch(rel, pat) for pat in config.get("exclude", []))):
             warnings.add((rel, SKIPPED_DOTFILE))  # what the store excludes is not worth a word
+
+    def text(rel: str, full: Path) -> bool:
+        try:
+            return _is_text(full)
+        except PermissionError:  # not binary, and not gone: listed, and save keeps its record (#86)
+            warnings.add((rel, UNREADABLE_FILE))
+            return False
 
     def unreadable(folder: Path) -> None:
         warnings.add((_shown(root, folder), UNREADABLE))
@@ -352,7 +379,7 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
                     continue
                 if full.is_symlink():
                     warnings.add((rel, "symlink in Claude Code auto memory; skipped"))
-                elif full.is_file() and _is_text(full):
+                elif full.is_file() and text(rel, full):
                     found.add(rel)
     else:
         roots, literals = set(), []
