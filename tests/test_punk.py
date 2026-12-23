@@ -2438,7 +2438,8 @@ class TestSymlinks(Base):
         b.restore(prune=True)
         self.assertFalse(os.path.lexists(pb / "CLAUDE.md"))
         self.assertFalse(os.path.lexists(pb / "AGENTS.md"))
-        # a project file linked into a folder not here (a submodule not checked out): held, and
+        # a project file linked into a folder not here (a vendored folder not fetched yet; an empty
+        # submodule folder reads as deleted, as on main): held, and
         # restore, --force and --prune included, leaves the link alone while A edits the file
         (pa / "CLAUDE.md").write_text("- back\n")
         a.sync()
