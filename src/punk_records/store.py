@@ -39,6 +39,7 @@ from .discover import (
     HELD,
     UNREADABLE,
     UNREADABLE_FILE,
+    UNWRITABLE,
     auto_memory_dir,
     classify_link,
     followed_target,
@@ -356,6 +357,27 @@ def _linked_folder(root: Path, rel: str, missing_only: bool = False, walked: boo
         if below and not missing_only and resolved != inside and inside not in resolved.parents:
             return link, "blocked", f"a link to {resolved}, outside {base}; refusing to write through it"
     return None
+
+
+def _cannot_write(path: Path, *, backup: bool = False) -> bool:
+    """True if punk may not write `path` (#88): the file itself, or to create it, the nearest folder
+    above it that exists; with `backup`, also its folder, for the .punk-bak copy next to it."""
+    try:
+        if backup and not os.access(path.parent, os.W_OK | os.X_OK):
+            return True
+        if os.path.exists(path):
+            return not os.access(path, os.W_OK)
+        folder = path.parent
+        while not os.path.exists(folder) and folder != folder.parent:
+            folder = folder.parent
+        return not os.access(folder, os.W_OK | os.X_OK)
+    except OSError:
+        return False
+
+
+def _cannot_remove(path: Path) -> bool:
+    """True if punk may not delete `path`: that needs its folder writable, not the file (#88)."""
+    return not os.access(path.parent, os.W_OK | os.X_OK)
 
 
 def _skip_linked(root: Path, rel: str, sid: str, skipped: set[str], actions: list,
@@ -968,9 +990,16 @@ class Store:
                         base.pop(rel, None)
                     continue
                 if rel in recfiles or prune:  # replaced by a regular file upstream, or pruning
+                    if _cannot_remove(dst):
+                        actions.append(Action("skipped", sid, rel, UNWRITABLE))
+                        continue
                     actions.append(Action("delete", sid, rel, "symlink"))
                     if not dry_run:
-                        dst.unlink()
+                        try:
+                            dst.unlink()
+                        except PermissionError:
+                            actions[-1] = Action("skipped", sid, rel, UNWRITABLE)
+                            continue
                         base.pop(rel, None)
                 else:
                     actions.append(Action("stale", sid, rel, "symlink removed from the store; --prune deletes it here"))
@@ -1068,12 +1097,19 @@ class Store:
                     if not force:
                         actions.append(Action("conflict", sid, rel, "symlink here, regular file in the store"))
                         continue
+                    if _cannot_remove(dst):
+                        actions.append(Action("skipped", sid, rel, UNWRITABLE))
+                        continue
                     actions.append(Action("update", sid, rel, "replaced local symlink"))
                     if not dry_run:
                         if not _inside(root, rel):
                             raise PunkError(f"refusing to write outside {root}: {rel}")
-                        dst.unlink()
-                        dst.write_bytes(rdata)
+                        try:
+                            dst.unlink()
+                            dst.write_bytes(rdata)
+                        except PermissionError:  # what os.access did not see (an ACL, a flag)
+                            actions[-1] = Action("skipped", sid, rel, UNWRITABLE)
+                            continue
                         synced[rel] = {"local": rec, "record": rec}
                         state["links"][sid].pop(rel, None)
                     continue
@@ -1096,12 +1132,19 @@ class Store:
                 note = ""
                 if not safe and loc is not None:
                     note = f"local copy kept as {Path(rel).name}.punk-bak"
+                if _cannot_write(dst, backup=bool(note)):  # listed, and the rest restored (#88)
+                    actions.append(Action("skipped", sid, rel, UNWRITABLE))
+                    continue
                 actions.append(Action("update" if loc else "add", sid, rel, note))
                 if not dry_run:
-                    if note:
-                        shutil.copy2(dst, dst.with_name(dst.name + ".punk-bak"))
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    dst.write_bytes(rdata)
+                    try:
+                        if note:
+                            shutil.copy2(dst, dst.with_name(dst.name + ".punk-bak"))
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        dst.write_bytes(rdata)
+                    except PermissionError:  # what os.access did not see (an ACL, a flag)
+                        actions[-1] = Action("skipped", sid, rel, UNWRITABLE)
+                        continue
                     synced[rel] = {"local": rec, "record": rec}
             for rel in sorted(set(synced) - set(recfiles) - set(stored_links)):
                 if never_memory(rel, cfg):  # stopped being a memory (excluded, a tool dotfile, ...):
@@ -1117,10 +1160,16 @@ class Store:
                     if not dry_run:
                         del synced[rel]
                 elif sha(dst.read_bytes()) == synced[rel]["local"]:
-                    if prune:
+                    if prune and _cannot_remove(dst):
+                        actions.append(Action("skipped", sid, rel, UNWRITABLE))
+                    elif prune:
                         actions.append(Action("delete", sid, rel))
                         if not dry_run:
-                            dst.unlink()
+                            try:
+                                dst.unlink()
+                            except PermissionError:
+                                actions[-1] = Action("skipped", sid, rel, UNWRITABLE)
+                                continue
                             del synced[rel]
                     else:
                         actions.append(Action("stale", sid, rel, "removed from the store; --prune deletes it here"))

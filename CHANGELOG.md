@@ -44,6 +44,11 @@
   crashed reading it. Now it is listed once as skipped, save keeps its record, and restore, `--force`
   and `--prune` included, leaves it as it is; edits from other machines arrive once it can be read
   again (#86)
+- A memory file punk can read but not write (`chmod 444`, or owned by another user), or a folder it
+  cannot write into, no longer crashes `punk sync` and `punk restore --force` with "Permission
+  denied" when another machine edited it, which also stopped everything after it from being
+  restored. Now restore lists it once as skipped and restores the rest, `--prune` leaves a file or
+  link it cannot delete, `punk status` says so too, and the edit arrives once it can be written (#88)
 
 ## 0.8.1 - 2026-12-18
 
