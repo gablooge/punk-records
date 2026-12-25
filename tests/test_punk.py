@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -47,9 +48,46 @@ def git(*args, cwd):
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
 
 
+def _is_link(path) -> bool:
+    """A symlink, or on Windows a junction or other reparse point: never followed while cleaning up."""
+    st = os.lstat(path)
+    return stat.S_ISLNK(st.st_mode) or \
+        bool(getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+
+
+def remove_tree(top: Path) -> None:
+    """Delete a test's temp folder (#91). Folders a test locked are made writable first, and on
+    Windows read-only files too (git writes its objects read-only, which Windows will not delete).
+    Links are removed, never followed, so nothing outside the folder is touched. Files are left alone
+    elsewhere: a hard link shares its mode with a file outside."""
+    def unlock(folder):
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if _is_link(entry.path):
+                    continue
+                is_dir = entry.is_dir(follow_symlinks=False)
+                if is_dir or os.name == "nt":
+                    os.chmod(entry.path, stat.S_IRWXU)
+                if is_dir:
+                    unlock(entry.path)
+
+    if not os.path.lexists(top):
+        return
+    if _is_link(top):  # the link goes; where it points is not ours (review 1)
+        if os.name == "nt" and os.path.isdir(top):
+            os.rmdir(top)  # a link to a folder on Windows: rmdir removes the link, not the folder
+        else:
+            os.unlink(top)
+        return
+    os.chmod(top, stat.S_IRWXU)
+    unlock(top)
+    shutil.rmtree(top)
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(remove_tree, self.tmp)
         self._env = dict(os.environ)
         os.environ.update(GIT_ENV)
         os.environ["HOME"] = str(self.tmp / "home")
@@ -66,6 +104,90 @@ class Base(unittest.TestCase):
         git("init", "-q", cwd=p)
         git("remote", "add", "origin", remote, cwd=p)
         return p
+
+
+class TestCleanup(unittest.TestCase):
+    """#91: every test's temp folder is deleted, even one a test left locked."""
+
+    def test_read_only_files_are_deleted(self):
+        top = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, top, True)
+        (top / "objects/3c").mkdir(parents=True)
+        (top / "objects/3c/15ad").write_text("git writes its objects read-only\n")
+        (top / "objects/3c/15ad").chmod(0o444)
+        remove_tree(top)
+        self.assertFalse(os.path.lexists(top))
+        remove_tree(top)  # already gone: nothing to do
+
+    @unittest.skipIf(os.name == "nt", "folders on Windows ignore chmod, and links need a privilege")
+    def test_locked_folders_are_unlocked_and_links_never_followed(self):
+        top, outside = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
+        self.addCleanup(remove_tree, outside)
+        (top / "app/sub").mkdir(parents=True)
+        (top / "app/sub/AGENTS.md").write_text("- locked in\n")
+        (top / "shut").mkdir()
+        (outside / "keep.md").write_text("precious\n")
+        (outside / "keep.md").chmod(0o444)
+        os.symlink(outside, top / "app/to-outside")
+        os.symlink(outside / "keep.md", top / "app/keep.md")
+        os.link(outside / "keep.md", top / "app/sub/hard.md")  # shares keep.md's mode (review 1)
+        (top / "app/sub").chmod(0o555)
+        (top / "app").chmod(0o555)
+        (top / "shut").chmod(0o000)
+        outside.chmod(0o555)
+        remove_tree(top)
+        self.assertFalse(os.path.lexists(top))
+        self.assertEqual(stat.S_IMODE(outside.stat().st_mode), 0o555)
+        self.assertEqual(stat.S_IMODE((outside / "keep.md").stat().st_mode), 0o444)
+        self.assertEqual((outside / "keep.md").read_text(), "precious\n")
+
+    @unittest.skipIf(os.name == "nt", "links need a privilege on Windows")
+    def test_a_top_that_is_a_link_is_removed_not_followed(self):
+        outside, parent = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
+        self.addCleanup(remove_tree, outside)
+        self.addCleanup(remove_tree, parent)
+        (outside / "inner").mkdir()
+        (outside / "keep.md").write_text("precious\n")
+        (outside / "keep.md").chmod(0o444)
+        (outside / "inner").chmod(0o555)
+        outside.chmod(0o555)
+        os.symlink(outside, parent / "top")
+        remove_tree(parent / "top")
+        self.assertFalse(os.path.lexists(parent / "top"))
+        self.assertEqual(stat.S_IMODE(outside.stat().st_mode), 0o555)
+        self.assertEqual(stat.S_IMODE((outside / "inner").stat().st_mode), 0o555)
+        self.assertEqual(stat.S_IMODE((outside / "keep.md").stat().st_mode), 0o444)
+
+    @unittest.skipUnless(os.name == "nt", "junctions are Windows only")
+    def test_a_junction_is_removed_not_entered(self):
+        import _winapi
+        top, outside = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
+        self.addCleanup(remove_tree, outside)
+        (outside / "keep.md").write_text("precious\n")
+        (outside / "keep.md").chmod(0o444)
+        _winapi.CreateJunction(str(outside), str(top / "j"))
+        remove_tree(top)
+        self.assertFalse(os.path.lexists(top))
+        self.assertEqual((outside / "keep.md").read_text(), "precious\n")
+        self.assertFalse(os.access(outside / "keep.md", os.W_OK))  # never entered, so still read-only
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "root, and folders on Windows, ignore chmod")
+    def test_a_test_that_fails_with_a_folder_locked_leaves_nothing_behind(self):
+        seen = []
+
+        class Locked(Base):
+            def test_it(inner):
+                seen.append(inner.tmp)
+                (inner.tmp / "home/app").mkdir()
+                (inner.tmp / "home/app/CLAUDE.md").write_text("- x\n")
+                (inner.tmp / "home/app").chmod(0o555)
+                inner.fail("before the finally that would unlock it")
+
+        result = unittest.TestResult()
+        Locked("test_it").run(result)
+        self.assertEqual(len(result.failures), 1)
+        self.assertEqual(result.errors, [])
+        self.assertFalse(os.path.lexists(seen[0]))
 
 
 class TestDiscovery(Base):
