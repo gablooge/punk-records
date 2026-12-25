@@ -56,19 +56,28 @@ def _is_link(path) -> bool:
 
 
 def remove_tree(top: Path) -> None:
-    """Delete a test's temp folder (#91). Folders a test locked and read-only files (git writes its
-    objects read-only, which Windows will not delete) are made writable first. Links are removed, never
-    followed, so nothing outside the folder is touched."""
+    """Delete a test's temp folder (#91). Folders a test locked are made writable first, and on
+    Windows read-only files too (git writes its objects read-only, which Windows will not delete).
+    Links are removed, never followed, so nothing outside the folder is touched. Files are left alone
+    elsewhere: a hard link shares its mode with a file outside."""
     def unlock(folder):
         with os.scandir(folder) as entries:
             for entry in entries:
                 if _is_link(entry.path):
                     continue
-                os.chmod(entry.path, stat.S_IRWXU)
-                if entry.is_dir(follow_symlinks=False):
+                is_dir = entry.is_dir(follow_symlinks=False)
+                if is_dir or os.name == "nt":
+                    os.chmod(entry.path, stat.S_IRWXU)
+                if is_dir:
                     unlock(entry.path)
 
     if not os.path.lexists(top):
+        return
+    if _is_link(top):  # the link goes; where it points is not ours (review 1)
+        if os.name == "nt" and os.path.isdir(top):
+            os.rmdir(top)  # a link to a folder on Windows: rmdir removes the link, not the folder
+        else:
+            os.unlink(top)
         return
     os.chmod(top, stat.S_IRWXU)
     unlock(top)
@@ -121,6 +130,7 @@ class TestCleanup(unittest.TestCase):
         (outside / "keep.md").chmod(0o444)
         os.symlink(outside, top / "app/to-outside")
         os.symlink(outside / "keep.md", top / "app/keep.md")
+        os.link(outside / "keep.md", top / "app/sub/hard.md")  # shares keep.md's mode (review 1)
         (top / "app/sub").chmod(0o555)
         (top / "app").chmod(0o555)
         (top / "shut").chmod(0o000)
@@ -130,6 +140,36 @@ class TestCleanup(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(outside.stat().st_mode), 0o555)
         self.assertEqual(stat.S_IMODE((outside / "keep.md").stat().st_mode), 0o444)
         self.assertEqual((outside / "keep.md").read_text(), "precious\n")
+
+    @unittest.skipIf(os.name == "nt", "links need a privilege on Windows")
+    def test_a_top_that_is_a_link_is_removed_not_followed(self):
+        outside, parent = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
+        self.addCleanup(remove_tree, outside)
+        self.addCleanup(remove_tree, parent)
+        (outside / "inner").mkdir()
+        (outside / "keep.md").write_text("precious\n")
+        (outside / "keep.md").chmod(0o444)
+        (outside / "inner").chmod(0o555)
+        outside.chmod(0o555)
+        os.symlink(outside, parent / "top")
+        remove_tree(parent / "top")
+        self.assertFalse(os.path.lexists(parent / "top"))
+        self.assertEqual(stat.S_IMODE(outside.stat().st_mode), 0o555)
+        self.assertEqual(stat.S_IMODE((outside / "inner").stat().st_mode), 0o555)
+        self.assertEqual(stat.S_IMODE((outside / "keep.md").stat().st_mode), 0o444)
+
+    @unittest.skipUnless(os.name == "nt", "junctions are Windows only")
+    def test_a_junction_is_removed_not_entered(self):
+        import _winapi
+        top, outside = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
+        self.addCleanup(remove_tree, outside)
+        (outside / "keep.md").write_text("precious\n")
+        (outside / "keep.md").chmod(0o444)
+        _winapi.CreateJunction(str(outside), str(top / "j"))
+        remove_tree(top)
+        self.assertFalse(os.path.lexists(top))
+        self.assertEqual((outside / "keep.md").read_text(), "precious\n")
+        self.assertFalse(os.access(outside / "keep.md", os.W_OK))  # never entered, so still read-only
 
     @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "root, and folders on Windows, ignore chmod")
     def test_a_test_that_fails_with_a_folder_locked_leaves_nothing_behind(self):
