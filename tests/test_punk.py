@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -47,9 +48,37 @@ def git(*args, cwd):
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
 
 
+def _is_link(path) -> bool:
+    """A symlink, or on Windows a junction or other reparse point: never followed while cleaning up."""
+    st = os.lstat(path)
+    return stat.S_ISLNK(st.st_mode) or \
+        bool(getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+
+
+def remove_tree(top: Path) -> None:
+    """Delete a test's temp folder (#91). Folders a test locked and read-only files (git writes its
+    objects read-only, which Windows will not delete) are made writable first. Links are removed, never
+    followed, so nothing outside the folder is touched."""
+    def unlock(folder):
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if _is_link(entry.path):
+                    continue
+                os.chmod(entry.path, stat.S_IRWXU)
+                if entry.is_dir(follow_symlinks=False):
+                    unlock(entry.path)
+
+    if not os.path.lexists(top):
+        return
+    os.chmod(top, stat.S_IRWXU)
+    unlock(top)
+    shutil.rmtree(top)
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(remove_tree, self.tmp)
         self._env = dict(os.environ)
         os.environ.update(GIT_ENV)
         os.environ["HOME"] = str(self.tmp / "home")
@@ -66,6 +95,59 @@ class Base(unittest.TestCase):
         git("init", "-q", cwd=p)
         git("remote", "add", "origin", remote, cwd=p)
         return p
+
+
+class TestCleanup(unittest.TestCase):
+    """#91: every test's temp folder is deleted, even one a test left locked."""
+
+    def test_read_only_files_are_deleted(self):
+        top = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, top, True)
+        (top / "objects/3c").mkdir(parents=True)
+        (top / "objects/3c/15ad").write_text("git writes its objects read-only\n")
+        (top / "objects/3c/15ad").chmod(0o444)
+        remove_tree(top)
+        self.assertFalse(os.path.lexists(top))
+        remove_tree(top)  # already gone: nothing to do
+
+    @unittest.skipIf(os.name == "nt", "folders on Windows ignore chmod, and links need a privilege")
+    def test_locked_folders_are_unlocked_and_links_never_followed(self):
+        top, outside = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
+        self.addCleanup(remove_tree, outside)
+        (top / "app/sub").mkdir(parents=True)
+        (top / "app/sub/AGENTS.md").write_text("- locked in\n")
+        (top / "shut").mkdir()
+        (outside / "keep.md").write_text("precious\n")
+        (outside / "keep.md").chmod(0o444)
+        os.symlink(outside, top / "app/to-outside")
+        os.symlink(outside / "keep.md", top / "app/keep.md")
+        (top / "app/sub").chmod(0o555)
+        (top / "app").chmod(0o555)
+        (top / "shut").chmod(0o000)
+        outside.chmod(0o555)
+        remove_tree(top)
+        self.assertFalse(os.path.lexists(top))
+        self.assertEqual(stat.S_IMODE(outside.stat().st_mode), 0o555)
+        self.assertEqual(stat.S_IMODE((outside / "keep.md").stat().st_mode), 0o444)
+        self.assertEqual((outside / "keep.md").read_text(), "precious\n")
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "root, and folders on Windows, ignore chmod")
+    def test_a_test_that_fails_with_a_folder_locked_leaves_nothing_behind(self):
+        seen = []
+
+        class Locked(Base):
+            def test_it(inner):
+                seen.append(inner.tmp)
+                (inner.tmp / "home/app").mkdir()
+                (inner.tmp / "home/app/CLAUDE.md").write_text("- x\n")
+                (inner.tmp / "home/app").chmod(0o555)
+                inner.fail("before the finally that would unlock it")
+
+        result = unittest.TestResult()
+        Locked("test_it").run(result)
+        self.assertEqual(len(result.failures), 1)
+        self.assertEqual(result.errors, [])
+        self.assertFalse(os.path.lexists(seen[0]))
 
 
 class TestDiscovery(Base):
