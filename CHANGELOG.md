@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.8.2 - 2026-12-27
+
+Bug fixes: a folder or file punk cannot read, write or reach on this machine is listed once and left as
+it is, instead of crashing a command or being saved as deleted (which made `restore --prune` delete it on
+other machines). `punk sync` also runs git's housekeeping after the push, which should stop an occasional
+"unable to create temporary file" failure (#74).
+
 - `punk sync` runs git's housekeeping (repack and the like) once, after the push, instead of letting
   git start it in the background after each fetch or commit. A background repack is thought to have
   overlapped punk's rebase onto the remote, failing now and then with "unable to create temporary
@@ -11,9 +18,9 @@
   outside the satellite. It used to fail with "File exists", "Symlink loop" (Python 3.9) or "refusing
   to write outside" before restoring anything after it. Now it lists that folder once and restores the
   rest: as skipped when the folder is not here, as blocked when it leaves the satellite, since this
-  machine then never gets the store's copies. `--prune` no longer deletes files behind such a folder.
+  machine then never gets the store's copies (the command then exits 1, where it used to stop with 2). `--prune` no longer deletes files behind such a folder.
   A project's auto memory is skipped the same way when `~/.claude` (or `CLAUDE_CONFIG_DIR`), or any
-  folder above it or below it down to the memory folder, is such a link
+  folder above it or below it down to the memory folder, is such a link (#76, #77)
 - `punk save` (and so `punk sync` and the session hooks) no longer removes files from the store when
   a folder on their path is a link to a folder not on this machine right now (a drive not mounted,
   dotfiles not checked out yet, a loop). It used to read them as deleted, so other machines saw them
@@ -49,6 +56,8 @@
   denied" when another machine edited it, which also stopped everything after it from being
   restored. Now restore lists it once as skipped and restores the rest, `--prune` leaves a file or
   link it cannot delete, `punk status` says so too, and the edit arrives once it can be written (#88)
+- Known gap: on Windows a folder link that is a directory junction (rather than a symlink) is not yet
+  seen as a link, so the folder-link checks above do not cover it (#82)
 
 ## 0.8.1 - 2026-12-18
 
