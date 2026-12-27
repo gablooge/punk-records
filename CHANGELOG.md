@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.8.2 - 2026-12-27
+
+Bug fixes: a folder or file punk cannot read, write or reach on this machine is listed once and left as
+it is, instead of crashing a command or being saved as deleted (which made `restore --prune` delete it on
+other machines), and `punk sync` no longer races git's background repack.
+
 - `punk sync` runs git's housekeeping (repack and the like) once, after the push, instead of letting
   git start it in the background after each fetch or commit. A background repack is thought to have
   overlapped punk's rebase onto the remote, failing now and then with "unable to create temporary
@@ -13,7 +19,7 @@
   rest: as skipped when the folder is not here, as blocked when it leaves the satellite, since this
   machine then never gets the store's copies. `--prune` no longer deletes files behind such a folder.
   A project's auto memory is skipped the same way when `~/.claude` (or `CLAUDE_CONFIG_DIR`), or any
-  folder above it or below it down to the memory folder, is such a link
+  folder above it or below it down to the memory folder, is such a link (#76, #77)
 - `punk save` (and so `punk sync` and the session hooks) no longer removes files from the store when
   a folder on their path is a link to a folder not on this machine right now (a drive not mounted,
   dotfiles not checked out yet, a loop). It used to read them as deleted, so other machines saw them
