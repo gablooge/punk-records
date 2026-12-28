@@ -73,11 +73,8 @@ def remove_tree(top: Path) -> None:
 
     if not os.path.lexists(top):
         return
-    if _is_link(top):  # the link goes; where it points is not ours (review 1)
-        if os.name == "nt" and os.path.isdir(top):
-            os.rmdir(top)  # a link to a folder on Windows: rmdir removes the link, not the folder
-        else:
-            os.unlink(top)
+    if _is_link(top):  # the link goes; where it points is not ours. On Windows unlink also removes a
+        os.unlink(top)  # link to a folder or a junction, never what it points to
         return
     os.chmod(top, stat.S_IRWXU)
     unlock(top)
@@ -161,13 +158,18 @@ class TestCleanup(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "junctions are Windows only")
     def test_a_junction_is_removed_not_entered(self):
         import _winapi
-        top, outside = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
-        self.addCleanup(remove_tree, outside)
+        top, outside, parent = (Path(tempfile.mkdtemp()) for _ in range(3))
+        for folder in (outside, top, parent):  # outside last: anything left points into it
+            self.addCleanup(remove_tree, folder)
         (outside / "keep.md").write_text("precious\n")
         (outside / "keep.md").chmod(0o444)
         _winapi.CreateJunction(str(outside), str(top / "j"))
         remove_tree(top)
         self.assertFalse(os.path.lexists(top))
+        # and a junction that is the folder to delete itself
+        _winapi.CreateJunction(str(outside), str(parent / "top"))
+        remove_tree(parent / "top")
+        self.assertFalse(os.path.lexists(parent / "top"))
         self.assertEqual((outside / "keep.md").read_text(), "precious\n")
         self.assertFalse(os.access(outside / "keep.md", os.W_OK))  # never entered, so still read-only
 
