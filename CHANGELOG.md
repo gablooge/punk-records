@@ -10,7 +10,16 @@
   restore does (`blocked`, so `punk save` exits 1 as `punk restore` does), `punk sync` lists it once,
   and nothing is read from or written to the folder it points to. The copies stay in the store while
   the link is there; to drop them, replace the link with a real folder, or `punk git rm` them and
-  `punk sync`. A folder linked to another inside the project still loses its files on save (#95) (#94)
+  `punk sync` (#94)
+- A folder linked to another inside the project (`.claude` linked to `shared/`), or inside HOME below
+  where punk looks (a skill folder linked to `~/code/skill`), is now read through, as restore already
+  wrote through it. Save used to take the store's files behind it as deleted, so `restore --prune`
+  deleted them on other machines, and never saved edits made there. Its files are saved under the
+  link's path, and a symlinked memory in it is recorded as the link spells it. A file that is also a
+  memory at its own path (`docs/CLAUDE.md` reached again through a link to `docs`) is synced once,
+  there: under the link it is neither saved, deleted nor restored on that machine, so another machine
+  with a real folder there keeps its own. A link back into a folder on its own path (a loop) is not
+  walked, and in HOME a link into a sensitive folder such as `~/.ssh` is not read (#95)
 
 ## 0.8.2 - 2026-12-27
 

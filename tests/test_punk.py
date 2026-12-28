@@ -1332,12 +1332,96 @@ class TestSync(Base):
         self.assertEqual([(x.kind, x.rel) for x in a.sync()], [("update", ".claude/rules/style.md")])
         b.sync()
         self.assertEqual((app_b / ".claude/rules/style.md").read_text(), "- style, edited\n")
-        # a linked folder that stays in the satellite is not held by this fix: restore writes through
-        # it, so save must read through it instead, which is #95. Until then, save as before.
+        # a linked folder that stays in the satellite is read through, as restore writes through it
+        # (#95): nothing to save
         shutil.move(str(app / ".claude"), str(app / "shared"))
         (app / ".claude").symlink_to("shared", target_is_directory=True)
-        self.assertEqual(sorted((x.kind, x.rel) for x in a.save(dry_run=True)),
-                         [("delete", ".claude/alias.md"), ("delete", ".claude/rules/style.md")])
+        self.assertEqual(a.save(dry_run=True), [])
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_a_folder_linked_inside_the_satellite_is_read_through(self):
+        """#95: scan did not walk into a folder linked inside the satellite, so save took the store's
+        files behind it as deleted and never saved edits there, while restore wrote through it. Now
+        scan reads it under the link's path, as restore writes it; a file that is also a memory at its
+        own path is synced once, there; a loop is not walked; in HOME no sensitive folder is read."""
+        home = Path(os.environ["HOME"])
+        remote = self.tmp / "remote.git"
+        git("init", "-q", "--bare", str(remote), cwd=self.tmp)
+        app = self.project("app")
+        (app / "shared/rules").mkdir(parents=True)
+        (app / "shared/rules/style.md").write_text("- style\n")
+        os.symlink("rules/style.md", app / "shared/alias.md")
+        (app / ".claude").symlink_to("shared", target_is_directory=True)
+        (app / "docs").mkdir()
+        (app / "docs/CLAUDE.md").write_text("- docs\n")
+        (app / "d2").symlink_to("docs", target_is_directory=True)  # docs/CLAUDE.md a second time
+        (app / "loop").symlink_to(".", target_is_directory=True)
+        memory = auto_memory_dir(app)
+        (memory / "kept").mkdir(parents=True)
+        (memory / "kept/t.md").write_text("- topic\n")
+        (memory / "topics").symlink_to("kept", target_is_directory=True)
+        (home / "code-x").mkdir()
+        (home / "code-x/SKILL.md").write_text("- x\n")
+        (home / ".ssh/k").mkdir(parents=True)
+        (home / ".ssh/k/SKILL.md").write_text("- never read\n")
+        (home / ".claude/skills").mkdir(parents=True)
+        (home / ".claude/skills/x").symlink_to(home / "code-x", target_is_directory=True)
+        (home / ".claude/skills/k").symlink_to(home / ".ssh/k", target_is_directory=True)
+        a = Store(self.tmp / "a")
+        a.init(machine="a")
+        a.git("remote", "add", "origin", str(remote))
+        sid = a.track(app)
+        self.assertEqual(sorted((x.kind, x.sat, x.rel) for x in a.sync()), sorted([
+            ("add", sid, ".claude/rules/style.md"), ("add", sid, ".claude/alias.md"),
+            # in auto memory every file is a memory at its own path too, so topics/t.md is kept/t.md
+            ("add", sid, "docs/CLAUDE.md"), ("add", sid, f"{AUTO_MEMORY}/kept/t.md"),
+            ("add", "global", ".claude/skills/x/SKILL.md")]))
+        self.assertEqual(a._links(sid), {".claude/alias.md": ".claude/rules/style.md"})
+        self.assertEqual(a.sync(), [])  # read back as written: nothing to do
+        b = Store(self.tmp / "b")
+        b.init(remote=str(remote), machine="b", track_global=False)
+        app_b = self.project("app_b")
+        b.track(app_b)
+        b.sync()
+        self.assertEqual((app_b / ".claude/rules/style.md").read_text(), "- style\n")
+        self.assertEqual(os.readlink(app_b / ".claude/alias.md"), "rules/style.md")
+        # edits both ways: A's through its link, B's written through it, no conflict
+        (app / ".claude/rules/style.md").write_text("- style, from a\n")
+        self.assertEqual([(x.kind, x.rel) for x in a.sync()], [("update", ".claude/rules/style.md")])
+        b.sync()
+        self.assertEqual((app_b / ".claude/rules/style.md").read_text(), "- style, from a\n")
+        (app_b / ".claude/rules/style.md").write_text("- style, from b\n")
+        b.sync()
+        self.assertEqual([(x.kind, x.rel) for x in a.sync()], [("update", ".claude/rules/style.md")])
+        self.assertEqual((app / "shared/rules/style.md").read_text(), "- style, from b\n")
+        self.assertTrue((app / ".claude").is_symlink())
+        self.assertEqual([(x.kind, x.rel) for x in b.restore(prune=True)], [])
+        # B has a real d2 folder: its d2/CLAUDE.md is B's, and A neither deletes nor overwrites it
+        (app_b / "d2").mkdir()
+        (app_b / "d2/CLAUDE.md").write_text("- b's own\n")
+        b.sync()
+        self.assertEqual(a.sync(), [])
+        self.assertEqual((app / "docs/CLAUDE.md").read_text(), "- docs\n")
+        self.assertIn(f"{sid}/d2/CLAUDE.md", [p.relative_to(a.records).as_posix() for p in a.records.rglob("*.md")])
+        self.assertEqual([(x.kind, x.rel) for x in b.sync()], [])
+        self.assertEqual((app_b / "d2/CLAUDE.md").read_text(), "- b's own\n")
+        # nothing from the sensitive folder, and the loop added nothing
+        self.assertNotIn(".claude/skills/k/SKILL.md", [x.rel for x in a.save(dry_run=True)])
+        self.assertFalse(any(p.name == "loop" for p in a.records.rglob("*")))
+        # B points the symlinked memory at another file: A follows, as a change from the store
+        (app_b / ".claude/rules/other.md").write_text("- other\n")
+        (app_b / ".claude/alias.md").unlink()
+        os.symlink("rules/other.md", app_b / ".claude/alias.md")
+        b.sync()
+        self.assertEqual(sorted((x.kind, x.rel) for x in a.sync()),
+                         [("add", ".claude/rules/other.md"), ("update", ".claude/alias.md")])
+        self.assertEqual(os.readlink(app / "shared/alias.md"), "rules/other.md")
+        # a folder linked back to one on its own path is a loop: not walked, so `.claude` linked to
+        # the project itself does not make `.claude/x.md`, `.claude/.claude/x.md`... memories
+        loopy = self.project("loopy")
+        (loopy / "x.md").write_text("- not a memory here\n")
+        (loopy / ".claude").symlink_to(".", target_is_directory=True)
+        self.assertEqual(scan(loopy).files, [])
 
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_a_file_where_a_folder_belongs_is_left_as_it_is(self):

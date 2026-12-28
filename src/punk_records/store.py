@@ -42,12 +42,14 @@ from .discover import (
     UNWRITABLE,
     auto_memory_dir,
     classify_link,
+    duplicate_of,
     followed_target,
     is_memory_path,
     local_path,
     never_memory,
     readable_file,
     scan,
+    spelled_target,
     under,
     unreadable_folder,
 )
@@ -401,12 +403,15 @@ OUTSIDE = "<outside>"
 
 
 def _local_link(root: Path, rel: str) -> str | None:
-    """Where the symlink at root/rel points (root-relative), OUTSIDE, or None if it is no symlink."""
+    """Where the symlink at root/rel points (root-relative), OUTSIDE, or None if it is no symlink.
+    Spelled as the link spells it when that is the same file through a folder linked inside the
+    satellite, as scan records it (#95)."""
     full = root / rel
     if not full.is_symlink():
         return None
     try:
-        return full.resolve().relative_to(root.resolve()).as_posix()
+        target = full.resolve()
+        return spelled_target(root, full, target) or target.relative_to(root.resolve()).as_posix()
     except (ValueError, OSError, RuntimeError):
         return OUTSIDE
 
@@ -1081,15 +1086,18 @@ class Store:
                         shut[rel] = UNREADABLE_FILE
                 except OSError:  # PermissionError on 3.9 behind a folder that cannot be read
                     pass
+            # a memory reached through a folder linked inside the satellite is restored at its own
+            # path, not again through the link (#95)
+            dup = frozenset(r for r in recfiles if duplicate_of(root, r, kind, cfg))
             if kind == "global":  # never write through a linked folder that duplicates another (#63)
                 scanned = scan(root, kind, cfg)
-                dup = scanned.duplicate_links
+                dup = dup | scanned.duplicate_links
                 # in HOME only scan knows which folders it lists (#81): restore leaves those alone too
                 shut.update((rel, why) for rel, why in scanned.warnings if why in HELD)
-                for rel in [r for r in recfiles if under(r, dup)]:
-                    recfiles.remove(rel)
-                    if not dry_run:
-                        synced.pop(rel, None)
+            for rel in [r for r in recfiles if under(r, dup)]:
+                recfiles.remove(rel)
+                if not dry_run:
+                    synced.pop(rel, None)
             skipped: set[str] = set()  # folders on the path restore does not write through
             actions.extend(self._restore_links(sid, root, kind, cfg, state, recfiles, force=force,
                                                prune=prune, dry_run=dry_run, dup=dup, skipped=skipped,
