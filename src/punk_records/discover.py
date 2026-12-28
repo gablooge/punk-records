@@ -234,6 +234,9 @@ class Scan(NamedTuple):
     # under them is saved, restored or deleted on this machine; a machine with a real folder there
     # syncs it as usual.
     duplicate_links: frozenset = frozenset()
+    # Linked folders scan saw and did not walk into (relative POSIX paths): it never follows a link
+    # below where it starts. Save must not take the store's files behind one as deleted (#94).
+    unwalked: frozenset = frozenset()
 
 
 def _followable(target: Path, trel: str, name: str) -> str:
@@ -307,6 +310,7 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
     links: dict[str, str] = {}
     followed: dict[str, str] = {}
     warnings: set[tuple[str, str]] = set()
+    unwalked: set[str] = set()
 
     def consider(full: Path) -> None:
         rel = full.relative_to(root).as_posix()
@@ -362,6 +366,8 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
         for dirpath, dirnames, filenames in readable_walk(start, quiet):
             dirnames[:] = [d for d in dirnames if d not in PRUNE
                            and not (d == AUTO_MEMORY and Path(dirpath) == root)]
+            unwalked.update(_shown(root, Path(dirpath) / d) for d in dirnames
+                            if os.path.islink(os.path.join(dirpath, d)))
             for name in filenames:
                 consider(Path(dirpath) / name)
 
@@ -374,7 +380,9 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
 
         def auto_shown(folder: Path) -> None:
             warnings.add(("/".join((AUTO_MEMORY, *folder.relative_to(auto).parts)), UNREADABLE))
-        for dirpath, _, filenames in readable_walk(auto, auto_shown) if not blocked and auto.is_dir() else ():
+        for dirpath, dirnames, filenames in readable_walk(auto, auto_shown) if not blocked and auto.is_dir() else ():
+            unwalked.update("/".join((AUTO_MEMORY, *(Path(dirpath) / d).relative_to(auto).parts))
+                            for d in dirnames if os.path.islink(os.path.join(dirpath, d)))
             for name in filenames:
                 full = Path(dirpath) / name
                 rel = f"{AUTO_MEMORY}/{full.relative_to(auto).as_posix()}"
@@ -427,8 +435,9 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
         for link in duplicates:
             warnings.add((link, _duplicate_note(root, link)))
         return Scan(sorted(found), dict(sorted(links.items())), sorted(warnings), dict(sorted(followed.items())),
-                    frozenset(duplicates))
-    return Scan(sorted(found), dict(sorted(links.items())), sorted(warnings), dict(sorted(followed.items())))
+                    frozenset(duplicates), frozenset(unwalked))
+    return Scan(sorted(found), dict(sorted(links.items())), sorted(warnings), dict(sorted(followed.items())),
+                unwalked=frozenset(unwalked))
 
 
 def unreadable_folder(path: Path, start: Path, listed: Path | None = None) -> Path | None:

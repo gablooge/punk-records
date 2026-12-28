@@ -1248,6 +1248,92 @@ class TestSync(Base):
         self.assertIn("global/.claude/skills/d.md", records())
 
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_save_keeps_files_behind_a_folder_linked_out_of_the_satellite(self):
+        """#94: scan never walks into a linked folder below where it starts, so save took the store's
+        files behind one that leaves the satellite as deleted, and `restore --prune` deleted them on
+        other machines, while restore listed the same folder as blocked. Now save keeps them and lists
+        the folder as restore does, once in sync; nothing is read from or written to where it points."""
+        home = Path(os.environ["HOME"])
+        remote = self.tmp / "remote.git"
+        git("init", "-q", "--bare", str(remote), cwd=self.tmp)
+        app = self.project("app")
+        (app / ".claude/rules").mkdir(parents=True)
+        (app / ".claude/rules/style.md").write_text("- style\n")
+        os.symlink("rules/style.md", app / ".claude/alias.md")
+        (app / "CLAUDE.md").write_text("- app\n")
+        memory = auto_memory_dir(app)
+        (memory / "topics").mkdir(parents=True)
+        (memory / "topics/t.md").write_text("- topic\n")
+        skill = home / ".claude/skills/review"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text("- review\n")
+        a = Store(self.tmp / "a")
+        a.init(machine="a")
+        a.git("remote", "add", "origin", str(remote))
+        sid = a.track(app)
+        a.sync()
+        b = Store(self.tmp / "b")
+        b.init(remote=str(remote), machine="b", track_global=False)
+        app_b = self.project("app_b")
+        b.track(app_b)
+        b.sync()
+
+        def records():
+            return sorted(p.relative_to(a.records).as_posix() for p in a.records.rglob("*.md"))
+        before, links = records(), a._links(sid)
+        self.assertIn(f"{sid}/.claude/rules/style.md", before)
+        self.assertIn(f"{sid}/{AUTO_MEMORY}/topics/t.md", before)
+        self.assertIn("global/.claude/skills/review/SKILL.md", before)
+        self.assertEqual(links, {".claude/alias.md": ".claude/rules/style.md"})
+        self.assertEqual((app_b / ".claude/rules/style.md").read_text(), "- style\n")
+        away = self.tmp / "away"
+        for case in ("empty", "not empty"):
+            with self.subTest(outside=case):
+                outside = self.tmp / "outside"
+                for name in ("claude", "topics", "review"):
+                    (outside / name / "rules").mkdir(parents=True)
+                    if case == "not empty":
+                        (outside / name / "rules/other.md").write_text("- not ours\n")
+                away.mkdir()
+                moves = [(app / ".claude", "claude"), (memory / "topics", "topics"), (skill, "review")]
+                for folder, name in moves:  # each becomes a link out of its satellite
+                    shutil.move(str(folder), str(away / name))
+                    folder.symlink_to(outside / name, target_is_directory=True)
+                want = sorted([("blocked", sid, ".claude"), ("blocked", sid, f"{AUTO_MEMORY}/topics"),
+                               ("blocked", "global", ".claude/skills/review")])
+                # restore also lists the symlinked memory it does not make through it (#76)
+                want_restore = sorted(want + [("blocked", sid, ".claude/alias.md")])
+                self.assertEqual(sorted((x.kind, x.sat, x.rel) for x in a.save(dry_run=True)), want)
+                self.assertEqual(sorted((x.kind, x.sat, x.rel) for x in a.restore(dry_run=True)), want_restore)
+                self.assertEqual(sorted((x.kind, x.sat, x.rel) for x in a.sync()), want_restore)  # once each
+                self.assertEqual(records(), before)
+                self.assertEqual(a._links(sid), links)
+                self.assertEqual(sorted(p.relative_to(outside).as_posix() for p in outside.rglob("*.md")),
+                                 [] if case == "empty" else
+                                 [f"{n}/rules/other.md" for n in ("claude", "review", "topics")])
+                # the other machine keeps its copies, prune included
+                self.assertEqual([(x.kind, x.rel) for x in b.sync()], [])
+                self.assertEqual([(x.kind, x.rel) for x in b.restore(prune=True)], [])
+                self.assertEqual((app_b / ".claude/rules/style.md").read_text(), "- style\n")
+                # the real folders back, and an edit: it syncs as before
+                for folder, name in moves:
+                    folder.unlink()
+                    shutil.move(str(away / name), str(folder))
+                away.rmdir()
+                shutil.rmtree(outside)
+                self.assertEqual(a.sync(), [])
+        (app / ".claude/rules/style.md").write_text("- style, edited\n")
+        self.assertEqual([(x.kind, x.rel) for x in a.sync()], [("update", ".claude/rules/style.md")])
+        b.sync()
+        self.assertEqual((app_b / ".claude/rules/style.md").read_text(), "- style, edited\n")
+        # a linked folder that stays in the satellite is not held by this fix: restore writes through
+        # it, so save must read through it instead, which is #95. Until then, save as before.
+        shutil.move(str(app / ".claude"), str(app / "shared"))
+        (app / ".claude").symlink_to("shared", target_is_directory=True)
+        self.assertEqual(sorted((x.kind, x.rel) for x in a.save(dry_run=True)),
+                         [("delete", ".claude/alias.md"), ("delete", ".claude/rules/style.md")])
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_a_file_where_a_folder_belongs_is_left_as_it_is(self):
         """#80: ~/.claude (or a folder above auto memory, or CLAUDE_CONFIG_DIR) that is a file, or a
         link to one, crashed restore and sync, and save took everything behind it as deleted, so
@@ -2937,7 +3023,7 @@ class TestSymlinks(Base):
         os.symlink(str(self.tmp / "outside.md"), p / "napkin.md")
         os.symlink("missing.md", p / "CLAUDE.local.md")
         os.symlink("CLAUDE.md", p / "notes.txt")  # not a memory path: ignored silently
-        files, links, warnings, followed, _ = scan(p)
+        files, links, warnings, followed, *_ = scan(p)
         self.assertEqual(followed, {})
         self.assertEqual(files, ["CLAUDE.md"])
         self.assertEqual(discover(p), ["CLAUDE.md"])

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `punk save` (and so `punk sync` and the session hooks) no longer removes files from the store when
+  a folder on their path is a link to a folder outside the project (or outside HOME, for one below
+  where punk looks, such as a skill folder), whether that folder is empty or not. It used to read
+  them as deleted, so other machines saw them as removed and `restore --prune` deleted their copies,
+  while restore listed the same folder as blocked. Now save keeps them and lists the folder as
+  restore does (`blocked`, so `punk save` exits 1 as `punk restore` does), `punk sync` lists it once,
+  and nothing is read from or written to the folder it points to. A folder linked to another inside
+  the project still loses its files on save (#95) (#94)
+
 ## 0.8.2 - 2026-12-27
 
 Bug fixes: a folder or file punk cannot read, write or reach on this machine is listed once and left as
