@@ -34,7 +34,7 @@ from punk_records.discover import (  # noqa: E402
     spelled_target,
 )
 from punk_records.mcp import handle  # noqa: E402
-from punk_records.store import NeedsAttention, PunkError, Store, normalize_remote  # noqa: E402
+from punk_records.store import NeedsAttention, PunkError, Store, _linked_folder, normalize_remote  # noqa: E402
 
 # Tests mean LF content on every OS. Path.write_text has no `newline` argument before Python 3.10,
 # and on Windows it would write CRLF.
@@ -1548,6 +1548,112 @@ class TestSync(Base):
         self.assertIn(".claude/rules/back", found.unwalked)
         self.assertFalse([r for r in [*found.files, *found.same] if "/back/" in r])
         self.assertFalse([r for r in [*found.files, *found.same] if r.startswith(f"{AUTO_MEMORY}/proj/")])
+        # review 2: the loop guard knows every folder on the way, not only where each walk started
+        (app / "la/b").mkdir(parents=True)
+        (app / "lc").mkdir()
+        (app / "la/b/l1").symlink_to("../../lc", target_is_directory=True)
+        (app / "lc/l2").symlink_to("../la/b", target_is_directory=True)
+        self.assertIn("la/b/l1/l2", scan(app).unwalked)
+        # and so does auto memory's, with the same depth limit
+        (memory / "la/b").mkdir(parents=True)
+        (memory / "lc").mkdir()
+        (memory / "la/b/l1").symlink_to("../../lc", target_is_directory=True)
+        (memory / "lc/l2").symlink_to("../la/b", target_is_directory=True)
+        for n in range(1, 5):
+            (memory / f"q{n}").mkdir()
+            if n > 1:
+                (memory / f"q{n - 1}/p{n}").symlink_to(f"../q{n}", target_is_directory=True)
+        (memory / "p1").symlink_to("q1", target_is_directory=True)
+        found = scan(app)
+        self.assertIn(f"{AUTO_MEMORY}/la/b/l1/l2", found.unwalked)
+        self.assertIn(f"{AUTO_MEMORY}/p1/p2/p3/p4", found.unwalked)
+        # an absolute target through a folder that is not there is not taken for the root
+        os.symlink(f"{app}/ghost/../CLAUDE.md", app / "shared/GHOST.md")
+        self.assertIsNone(spelled_target(app, app / "shared/GHOST.md", app / "CLAUDE.md"))
+        # a symlinked memory into version control data through a linked skill folder is not read
+        (home / "dots/.git").mkdir(parents=True)
+        (home / "dots/.git/notes.md").write_text("- git notes\n")
+        (home / ".claude/skills/d").symlink_to(home / "dots/.git", target_is_directory=True)
+        os.symlink("skills/d/notes.md", home / ".claude/napkin.md")
+        self.assertNotIn(".claude/napkin.md", scan(home, "global").links)
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_a_link_never_leads_into_version_control_or_a_hidden_home_folder(self):
+        """#95 review 2: a folder link inside the satellite is not followed into a folder punk never
+        reads (.git, node_modules, a sensitive folder), whatever the link is called, nor in HOME into
+        a hidden folder punk does not walk itself (~/.config holds gh's token). Restore does not write
+        through one either: B's files stay in the store, and A's .git is not touched."""
+        home = Path(os.environ["HOME"])
+        remote = self.tmp / "remote.git"
+        git("init", "-q", "--bare", str(remote), cwd=self.tmp)
+        app = self.project("app")
+        hook = app / ".git/hooks/pre-commit"
+        hook.write_text("#!/bin/sh\necho mine\n")
+        hook.chmod(0o755)
+        (app / ".claude/skills").mkdir(parents=True)
+        (app / ".claude/skills/x").symlink_to("../../.git", target_is_directory=True)
+        (app / ".cursor/rules").mkdir(parents=True)
+        (app / ".cursor/rules/g").symlink_to("../../.git", target_is_directory=True)
+        (app / "node_modules/pkg").mkdir(parents=True)
+        (app / "node_modules/pkg/CLAUDE.md").write_text("- a package's\n")
+        (app / "pk").symlink_to("node_modules/pkg", target_is_directory=True)
+        found = scan(app)
+        self.assertEqual(found.files, [])
+        self.assertEqual(found.same, {})
+        self.assertLessEqual({".claude/skills/x", ".cursor/rules/g", "pk"}, set(found.unwalked))
+        a = Store(self.tmp / "a")
+        a.init(machine="a", track_global=False)
+        a.git("remote", "add", "origin", str(remote))
+        sid = a.track(app)
+        self.assertEqual(a.sync(), [])
+        b = Store(self.tmp / "b")
+        b.init(remote=str(remote), machine="b", track_global=False)
+        app_b = self.project("app_b")
+        b.track(app_b)
+        b.sync()
+        (app_b / ".claude/skills/x/hooks").mkdir(parents=True)
+        (app_b / ".claude/skills/x/hooks/pre-commit").write_text("#!/bin/sh\necho from b\n")
+        b.sync()
+        self.assertEqual([(x.kind, x.rel) for x in a.sync()], [("blocked", ".claude/skills/x")])
+        self.assertEqual(hook.read_text(), "#!/bin/sh\necho mine\n")
+        self.assertTrue(os.access(hook, os.X_OK))
+        self.assertTrue((a.records / sid / ".claude/skills/x/hooks/pre-commit").is_file())
+        # HOME: a skill folder may link to ~/code-x, not into ~/.config; and under ~/code-x, nothing
+        # from a sensitive folder
+        (home / ".config/gh").mkdir(parents=True)
+        (home / ".config/gh/hosts.yml").write_text("github.com:\n  oauth_token: not-a-real-token\n")
+        (home / "code-x/gcloud").mkdir(parents=True)
+        (home / "code-x/SKILL.md").write_text("- x\n")
+        (home / "code-x/gcloud/creds.json").write_text("{}\n")
+        (home / ".claude/skills").mkdir(parents=True)
+        (home / ".claude/skills/c").symlink_to(home / ".config", target_is_directory=True)
+        (home / ".claude/skills/x").symlink_to(home / "code-x", target_is_directory=True)
+        found = scan(home, "global")
+        self.assertEqual([f for f in found.files if f.startswith(".claude/skills/")], [".claude/skills/x/SKILL.md"])
+        self.assertLessEqual({".claude/skills/c", ".claude/skills/x/gcloud"}, set(found.unwalked))
+        self.assertEqual(_linked_folder(home, ".claude/skills/c/gh/hosts.yml", walked=False)[:2],
+                         (".claude/skills/c", "blocked"))
+        self.assertIsNone(_linked_folder(home, ".claude/skills/x/SKILL.md", walked=False))
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_a_home_folder_turned_into_a_link_keeps_its_records(self):
+        """#95 review 2: in HOME too, a memory reached through a folder linked inside it that is a memory
+        at its own path is synced once: ~/.claude/commands/x turned into a link to ../skills/x keeps
+        both records, and save deletes neither."""
+        home = Path(os.environ["HOME"])
+        for d in (".claude/commands/x", ".claude/skills/x"):
+            (home / d).mkdir(parents=True)
+            (home / d / "SKILL.md").write_text("- x\n")
+        store = Store(self.tmp / "store")
+        store.init(machine="a")
+        store.sync()
+        self.assertTrue((store.records / "global/.claude/commands/x/SKILL.md").is_file())
+        shutil.rmtree(home / ".claude/commands/x")
+        (home / ".claude/commands/x").symlink_to("../skills/x", target_is_directory=True)
+        self.assertIn(".claude/commands/x/SKILL.md", scan(home, "global").same)
+        self.assertEqual(store.save(dry_run=True), [])
+        self.assertEqual(store.sync(), [])
+        self.assertTrue((store.records / "global/.claude/commands/x/SKILL.md").is_file())
 
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_a_file_where_a_folder_belongs_is_left_as_it_is(self):

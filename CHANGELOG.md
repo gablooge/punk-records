@@ -20,10 +20,13 @@
   to `shared`) is synced once, under the spelling the store already has, or at its own path when the
   store has both or neither: the other spelling is neither saved, deleted nor restored on that
   machine, so a folder turned into a link keeps its record and another machine with a real folder
-  there keeps its own. A link back into a folder on its own path (a loop) is not walked, links are
-  followed at most 3 deep, and in HOME a link into a sensitive folder such as `~/.ssh` is not read,
-  directly or through another link. A skill folder linked into a dot folder in HOME is read in full,
-  like any skill folder (#95)
+  there keeps its own. A link back into a folder on its own path (a loop) is not walked, and links
+  are followed at most 3 deep. A link is never followed, read or written through into a folder punk
+  never reads, whatever the link is called: `.git` (so a store change cannot reach a project's
+  hooks or config), `node_modules` and the other build folders, and sensitive folders such as
+  `.ssh` or `gcloud`, directly or through another link. In HOME a link is not followed into a hidden
+  folder punk does not walk itself (`~/.config`, which holds tokens) or into `~/Library`; a skill
+  folder linked to `~/code/skill` is read in full, like any skill folder (#95)
 
 ## 0.8.2 - 2026-12-27
 

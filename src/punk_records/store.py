@@ -44,11 +44,14 @@ from .discover import (
     classify_link,
     duplicate_of,
     followed_target,
+    hidden_in_home,
+    home_link_roots,
     is_memory_path,
     local_path,
     never_memory,
     readable_file,
     scan,
+    shut_away,
     spelled_target,
     under,
     unreadable_folder,
@@ -403,6 +406,14 @@ def _linked_folder(root: Path, rel: str, missing_only: bool = False, walked: boo
         resolved, inside = Path(os.path.realpath(folder)), Path(os.path.realpath(base))
         if below and not missing_only and resolved != inside and inside not in resolved.parents:
             return link, "blocked", f"a link to {resolved}, outside {base}; refusing to write through it"
+        # a link that leads into version control data, a package folder or a sensitive folder, under
+        # any name (#95 review 2): scan does not read there, and restore does not write there
+        real = os.path.realpath(base.joinpath(*parts))
+        if below and not missing_only and (Path(real) == inside or inside in Path(real).parents) \
+                and (shut_away(real, str(inside))
+                     or not walked and hidden_in_home(real, str(inside), home_link_roots(root))):
+            return link, "blocked", (f"a link into {real}, a folder punk never reads or writes; "
+                                     "refusing to write through it")
     return None
 
 

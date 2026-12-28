@@ -128,6 +128,16 @@ AUTO_MEMORY = "@claude-memory"
 # Global (dotfiles-style) symlinks are never followed into these directories.
 SENSITIVE_SEGMENTS = {".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".password-store",
                       "gcloud", ".netrc", ".git-credentials"}
+# Folders punk never reads or writes through a link, whatever name the link has (#95 review 2): what
+# scan never walks into, version control data, and the sensitive folders above.
+SHUT_AWAY = PRUNE | FORBIDDEN_SEGMENTS | SENSITIVE_SEGMENTS
+
+
+def shut_away(real: str, within: str) -> bool:
+    """True if the real path `real`, inside `within`, goes through a folder in SHUT_AWAY."""
+    return any(p in SHUT_AWAY for p in Path(os.path.relpath(real, within)).parts)
+
+
 # ...and only to files that look like memories: these suffixes, or the link's own file name.
 FOLLOW_SUFFIXES = {".md", ".mdc", ".markdown", ".txt"}
 
@@ -364,6 +374,22 @@ def followed_target(root: Path, full: Path, config: dict | None = None) -> str |
     return trel if mode == "follow" else None
 
 
+def home_link_roots(home: Path) -> list[str]:
+    """Real paths of the folders scan walks in HOME by default (~/.claude/skills, ~/.claude/commands, ...)."""
+    return [os.path.realpath(Path(home) / prefix) for pat in _globs("global", {})
+            for prefix in [_static_prefix(pat)] if prefix and prefix != pat]
+
+
+def hidden_in_home(real: str, home: str, roots: list[str]) -> bool:
+    """True if `real`, a real path inside HOME, goes through a hidden folder or ~/Library and is under
+    no folder scan walks there. A folder link may lead to ~/code/skill, not into ~/.config, which
+    holds tokens (gh's hosts.yml) under names no list can cover (#95 review 2)."""
+    parts = Path(os.path.relpath(real, home)).parts
+    if not any(p.startswith(".") for p in parts) and parts[:1] != ("Library",):
+        return False
+    return not any(real == r or real.startswith(r.rstrip(os.sep) + os.sep) for r in roots)
+
+
 def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
     """Find memories under `root`. See `Scan` for what each field holds."""
     config = config or {}
@@ -375,20 +401,22 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
     unwalked: set[str] = set()
     same: dict[str, str] = {}  # memories reached through a linked folder that are memories at their own path
 
+    home_roots = home_link_roots(root) if kind == "global" else []
+
     def follow(link: str, within: str, chain: tuple) -> bool:
         """True if scan walks the linked folder `link`: one that stays `within` the satellite (#95),
-        is no folder already on the way (a loop), and in HOME leads into no sensitive folder. One that
-        leaves is not read; save keeps the store's files behind it (#94)."""
+        is no folder already on the way (a loop), and leads into no folder punk never reads (version
+        control data, a build or package folder, a sensitive folder, and in HOME a hidden folder
+        punk does not walk itself, such as ~/.config). One that leaves is not read;
+        save keeps the store's files behind it (#94)."""
         real = os.path.realpath(link)
         if not os.path.isdir(real) or not (real == within or real.startswith(within.rstrip(os.sep) + os.sep)):
             return False
         if any(real == c or c.startswith(real.rstrip(os.sep) + os.sep) for c in chain):
             return False
-        if kind == "global":
-            parts = PurePosixPath(Path(os.path.relpath(real, within)).as_posix()).parts
-            if any(x in FORBIDDEN_SEGMENTS or x in SENSITIVE_SEGMENTS for x in parts):
-                return False
-        return True
+        if kind == "global" and hidden_in_home(real, within, home_roots):
+            return False
+        return not shut_away(real, within)
 
     def consider(full: Path) -> None:
         rel = full.relative_to(root).as_posix()
@@ -451,6 +479,9 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
         for dirpath, dirnames, filenames in readable_walk(start, quiet):
             dirnames[:] = [d for d in dirnames if d not in PRUNE
                            and not (d == AUTO_MEMORY and Path(dirpath) == root)]
+            if depth:  # under a link: no folder punk never reads, whatever is above it
+                unwalked.update(_shown(root, Path(dirpath) / d) for d in dirnames if d in SHUT_AWAY)
+                dirnames[:] = [d for d in dirnames if d not in SHUT_AWAY]
             for d in dirnames:
                 link = os.path.join(dirpath, d)
                 if not os.path.islink(link):
@@ -475,6 +506,10 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
         def auto_walk(start: Path, chain: tuple = (), depth: int = 0) -> None:
             chain = chain + (os.path.realpath(start),)
             for dirpath, dirnames, filenames in readable_walk(start, auto_shown):
+                if depth:
+                    unwalked.update("/".join((AUTO_MEMORY, *(Path(dirpath) / d).relative_to(auto).parts))
+                                    for d in dirnames if d in SHUT_AWAY)
+                    dirnames[:] = [d for d in dirnames if d not in SHUT_AWAY]
                 for d in dirnames:
                     link = os.path.join(dirpath, d)
                     if not os.path.islink(link):

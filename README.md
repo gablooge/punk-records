@@ -461,6 +461,13 @@ punk --agent acme/support session end --project ~/agents/support     # save, the
   and the link is recorded in `satellites/<id>.json`, then recreated on other machines. Only links
   that resolve to a memory file inside the same project are recorded. Links that point outside the
   project are never followed. `punk scan` and `punk save` warn about them instead.
+- **Linked folders inside are read through.** A folder linked to another folder in the same project
+  (or auto memory folder, or `$HOME`), such as `.claude -> shared`, is read and restored under the
+  link's path. A file reached both ways is synced once, under the path the store already has. Links
+  are followed at most 3 deep and never in a loop, and never into `.git`, `node_modules` and other
+  build folders, or sensitive folders, whatever the link is called; in `$HOME` never into a hidden
+  folder punk does not walk itself, such as `~/.config`. A folder linked out of the project is
+  listed as blocked, and its files in the store are kept.
 - **Dotfiles work.** For global memories, a link such as `~/.claude/CLAUDE.md ->
   ~/dotfiles/claude/CLAUDE.md` is followed: the content is stored, and restores write through the
   link into your dotfiles repo. Only non-executable Markdown/text files (or files with the same name
@@ -480,7 +487,8 @@ example) can rely on its layout, described in
   file is blocked by default. You can pass `--redact` to store it with secrets replaced, or put
   `punk:allow` on a line to mark a false positive.
 - **Restricted writes.** `restore` only writes paths that match the memory patterns. It never writes
-  into `.git/`, outside the project, through `..`, or through an existing symlink. Recreated symlinks
+  into `.git/`, outside the project, through `..`, or through an existing symlink other than a linked
+  folder that stays inside (see above). Recreated symlinks
   must point from one memory path to another inside the project, so a tampered store or bundle can't
   plant hooks or scripts in your repos.
 - **Keep the remote private.** Memories describe your code and habits. On a host you do not trust,
