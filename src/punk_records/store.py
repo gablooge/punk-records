@@ -819,7 +819,7 @@ class Store:
             actions.extend(Action("skipped", sid, rel, why) for rel, why in scanned.warnings
                            if not (why == DANGLING_LINK and rel in tracked))
             away = self._away(sid, root, set(synced) - set(found), set(state["links"].get(sid, {}))
-                              - set(local_links), actions)
+                              - set(local_links), actions, scanned.unwalked)
             for rel in found:
                 data = local_path(root, rel).read_bytes()
                 loc = sha(data)
@@ -888,11 +888,13 @@ class Store:
         return actions
 
     @staticmethod
-    def _away(sid: str, root: Path, gone: set[str], gone_links: set[str], actions: list) -> set[str]:
+    def _away(sid: str, root: Path, gone: set[str], gone_links: set[str], actions: list,
+              unwalked: frozenset = frozenset()) -> set[str]:
         """Of the files and symlinked memories saved before and not found now, those behind a folder
-        that links to one not on this machine (a drive not mounted, dotfiles not checked out yet), or
-        behind one that cannot be read (#81). They are not here right now, not deleted, so save keeps
-        them; the folder is listed once, by scan if it could not list it."""
+        that links to one not on this machine (a drive not mounted, dotfiles not checked out yet),
+        behind one that cannot be read (#81), or behind one scan did not walk into that leaves the
+        satellite (#94). They are not here to read, not deleted, so save keeps them; the folder is
+        listed once, by scan if it could not list it, and as restore lists it."""
         away, listed = set(), set()
         # folders scan could not list (#81), in HOME only scan knows which folders it lists, and
         # links whose file cannot be reached (#84)
@@ -904,11 +906,16 @@ class Store:
             # a folder that leaves the satellite is read by save as before, but one not here below it
             # (a drive not mounted inside a ~/.claude linked out of HOME) still holds back
             linked = _linked_folder(root, rel, missing_only=True, walked=sid != GLOBAL_ID)
+            if not linked and under(rel, unwalked):
+                # scan never read behind it, so its files were not seen, not deleted (#94); one that
+                # stays in the satellite is not held here
+                linked = _linked_folder(root, rel, walked=sid != GLOBAL_ID)
+                linked = linked if linked and linked[1] == "blocked" else None
             if linked:
                 away.add(rel)
                 if linked[0] not in listed:
                     listed.add(linked[0])
-                    actions.append(Action("skipped", sid, linked[0], linked[2]))
+                    actions.append(Action(linked[1], sid, linked[0], linked[2]))
         return away
 
     def _save_links(self, sid: str, local: dict[str, str], state: dict, *, force: bool,
@@ -1305,7 +1312,8 @@ class Store:
         from .team import Team
         for name, error in Team(self).update():  # read-only subscriptions; never block your own sync
             actions.append(Action("skipped", f"@{name}", note=f"could not update: {error}"))
-        actions += [a for a in self.restore(ids) if not (a.kind == "skipped" and a in actions)]
+        # a folder save already listed is listed once (#78, #94)
+        actions += [a for a in self.restore(ids) if not (a.kind in ("skipped", "blocked") and a in actions)]
         self._maintain()
         if held:
             held.actions = actions
