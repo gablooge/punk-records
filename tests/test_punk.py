@@ -1634,6 +1634,98 @@ class TestSync(Base):
         self.assertEqual(_linked_folder(home, ".claude/skills/c/gh/hosts.yml", walked=False)[:2],
                          (".claude/skills/c", "blocked"))
         self.assertIsNone(_linked_folder(home, ".claude/skills/x/SKILL.md", walked=False))
+        # review 3: restore checks the whole path below the link, not only where the link points
+        self.assertEqual(_linked_folder(home, ".claude/skills/x/gcloud/creds.json", walked=False)[:2],
+                         (".claude/skills/x", "blocked"))
+        (app / "shared").mkdir()
+        (app / "pk2").symlink_to("shared", target_is_directory=True)
+        self.assertEqual(_linked_folder(app, "pk2/node_modules/m/CLAUDE.md")[:2], ("pk2", "blocked"))
+        self.assertIsNone(_linked_folder(app, "pk2/CLAUDE.md"))
+        # in HOME also ~/Library, a non-hidden folder punk never reads, and .hg in a project
+        (home / "Library/Stuff").mkdir(parents=True)
+        (home / "Library/Stuff/SKILL.md").write_text("- stuff\n")
+        (home / ".claude/skills/l").symlink_to(home / "Library/Stuff", target_is_directory=True)
+        (home / ".claude/skills/b").symlink_to(home / "code-x/gcloud", target_is_directory=True)
+        found = scan(home, "global")
+        self.assertLessEqual({".claude/skills/l", ".claude/skills/b"}, set(found.unwalked))
+        self.assertEqual([f for f in found.files if f.startswith(".claude/skills/")], [".claude/skills/x/SKILL.md"])
+        (app / ".hg").mkdir()
+        (app / ".hg/notes.md").write_text("- hg\n")
+        (app / ".cursor/rules/h").symlink_to("../../.hg", target_is_directory=True)
+        self.assertIn(".cursor/rules/h", scan(app).unwalked)
+        # auto memory prunes under a link too
+        memory = auto_memory_dir(app)
+        (memory / "sub/node_modules").mkdir(parents=True)
+        (memory / "sub/node_modules/x.md").write_text("- dep\n")
+        (memory / "lk").symlink_to("sub", target_is_directory=True)
+        found = scan(app)
+        self.assertIn(f"{AUTO_MEMORY}/lk/node_modules", found.unwalked)
+        self.assertNotIn(f"{AUTO_MEMORY}/lk/node_modules/x.md", found.same)
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_a_link_to_git_spelled_in_other_case_is_refused(self):
+        """#95 review 3: on a file system that ignores case (macOS, Windows), `.GIT` is `.git`: a link
+        to it is not followed, and restore does not write through it."""
+        app = self.project("app")
+        if not (app / ".GIT").exists():
+            self.skipTest("this file system tells case apart")
+        (app / ".claude/skills").mkdir(parents=True)
+        (app / ".claude/skills/x").symlink_to("../../.GIT", target_is_directory=True)
+        found = scan(app)
+        self.assertEqual(found.files, [])
+        self.assertIn(".claude/skills/x", found.unwalked)
+        self.assertEqual(_linked_folder(app, ".claude/skills/x/hooks/pre-commit")[:2],
+                         (".claude/skills/x", "blocked"))
+        home = Path(os.environ["HOME"])
+        (home / "Library/Keys").mkdir(parents=True)
+        (home / "Library/Keys/token.txt").write_text("not-a-real-token\n")
+        (home / ".claude/skills").mkdir(parents=True)
+        (home / ".claude/skills/l").symlink_to(home / "library/Keys", target_is_directory=True)
+        self.assertIn(".claude/skills/l", scan(home, "global").unwalked)
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_forbidden_and_sensitive_names_ignore_case(self):
+        """#95 review 3, also on main: `.GIT/CLAUDE.md` is no memory path (a tampered store cannot
+        have restore write into `.git` on macOS), and a dotfile link into `~/.SSH` is not followed."""
+        self.assertFalse(is_memory_path(".GIT/CLAUDE.md", "project"))
+        self.assertFalse(is_memory_path("Node_Modules/pkg/CLAUDE.md", "project"))
+        self.assertTrue(is_memory_path("docs/CLAUDE.md", "project"))
+        # a store's `include` pattern (a tampered punk.json) cannot reach it either
+        wide = {"include": ["dots/*"]}
+        self.assertFalse(is_memory_path("dots/.GIT/hooks/pre-commit", "global", wide))
+        self.assertTrue(is_memory_path("dots/hooks/pre-commit", "global", wide))
+        home = Path(os.environ["HOME"])
+        (home / ".SSH").mkdir()
+        (home / ".SSH/notes.md").write_text("- key notes\n")
+        (home / ".claude").mkdir(exist_ok=True)
+        os.symlink(home / ".SSH/notes.md", home / ".claude/CLAUDE.md")
+        found = scan(home, "global")
+        self.assertNotIn(".claude/CLAUDE.md", found.files)
+        self.assertNotIn(".claude/CLAUDE.md", found.followed)
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_claude_linked_into_a_hidden_dotfiles_folder_still_restores(self):
+        """#95 review 3: ~/.claude (or ~/.gemini) linked to ~/.dotfiles/claude is a dotfiles setup punk
+        supported before: the HOME rule for hidden folders is only for links below a folder scan walks,
+        so restore still writes CLAUDE.md through it."""
+        home = Path(os.environ["HOME"])
+        for name in ("claude", "gemini"):
+            (home / ".dotfiles" / name).mkdir(parents=True)
+            (home / f".{name}").symlink_to(home / ".dotfiles" / name, target_is_directory=True)
+        (home / ".claude/CLAUDE.md").write_text("- mine\n")
+        (home / ".gemini/GEMINI.md").write_text("- gem\n")
+        store = Store(self.tmp / "store")
+        store.init(machine="a")
+        self.assertEqual([x.kind for x in store.sync() if x.kind == "blocked"], [])
+        self.assertIsNone(_linked_folder(home, ".claude/CLAUDE.md", walked=False))
+        # another machine's edit reaches the files behind the links
+        (store.records / "global/.claude/CLAUDE.md").write_text("- from b\n")
+        (store.records / "global/.gemini/GEMINI.md").write_text("- gem from b\n")
+        store.git("commit", "-qam", "b's edits")
+        self.assertEqual(sorted((x.kind, x.rel) for x in store.restore()),
+                         [("update", ".claude/CLAUDE.md"), ("update", ".gemini/GEMINI.md")])
+        self.assertEqual((home / ".dotfiles/claude/CLAUDE.md").read_text(), "- from b\n")
+        self.assertEqual((home / ".dotfiles/gemini/GEMINI.md").read_text(), "- gem from b\n")
 
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_a_home_folder_turned_into_a_link_keeps_its_records(self):
@@ -1651,6 +1743,10 @@ class TestSync(Base):
         shutil.rmtree(home / ".claude/commands/x")
         (home / ".claude/commands/x").symlink_to("../skills/x", target_is_directory=True)
         self.assertIn(".claude/commands/x/SKILL.md", scan(home, "global").same)
+        # a link to a folder scan walks itself is followed (review 3: the root, not only below it)
+        (home / ".claude/agents").mkdir(parents=True)
+        (home / ".claude/agents/s").symlink_to("../skills", target_is_directory=True)
+        self.assertIn(".claude/agents/s/x/SKILL.md", scan(home, "global").same)
         self.assertEqual(store.save(dry_run=True), [])
         self.assertEqual(store.sync(), [])
         self.assertTrue((store.records / "global/.claude/commands/x/SKILL.md").is_file())

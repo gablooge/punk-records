@@ -26,9 +26,10 @@ These guarantees must always hold. Breaking any of them is a vulnerability:
    a `.git` or `..` segment, never outside the project (or `$HOME` for global memories), and never
    through a symlink other than a followed dotfile link or a linked folder that stays inside, as
    documented in the README. A linked folder is never written through when it leads, under any
-   name, into `.git` or another version control folder, a build or package folder, a sensitive
-   folder (`.ssh`, `gcloud`, ...), or, in `$HOME`, a hidden folder punk does not walk itself
-   (`~/.config`) or `~/Library`. A tampered store, bundle or `punk.json` must not be able to plant
+   name and in any case, into `.git` or another version control folder, a build or package
+   folder, a sensitive folder (`.ssh`, `gcloud`, ...), or, for a link inside a folder punk walks in
+   `$HOME` (a skill folder), a hidden folder punk does not walk itself (`~/.config`) or
+   `~/Library`. A tampered store, bundle or `punk.json` must not be able to plant
    git hooks, scripts or other files.
 2. **Recreated symlinks stay inside.** Links restored from the store only point from one memory
    file to another inside the same project.

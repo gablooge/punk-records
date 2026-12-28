@@ -123,19 +123,27 @@ MAX_BYTES = 1_000_000
 # <CLAUDE_CONFIG_DIR or ~/.claude>/projects/<repo path, non-alphanumerics as "-">/memory/, keyed by
 # the repo's path on this machine. Stored as <satellite>/@claude-memory/<file>, so another machine
 # (or another checkout path) restores it into its own folder.
+# The same, compared without case: on macOS and Windows `.GIT` is `.git` (#95 review 3).
+_FORBIDDEN_FOLDED = {s.casefold() for s in FORBIDDEN_SEGMENTS}
+_PRUNE_FOLDED = {s.casefold() for s in PRUNE}
+
 AUTO_MEMORY = "@claude-memory"
 
 # Global (dotfiles-style) symlinks are never followed into these directories.
 SENSITIVE_SEGMENTS = {".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".password-store",
                       "gcloud", ".netrc", ".git-credentials"}
+_SENSITIVE_FOLDED = {s.casefold() for s in SENSITIVE_SEGMENTS}
+
 # Folders punk never reads or writes through a link, whatever name the link has (#95 review 2): what
 # scan never walks into, version control data, and the sensitive folders above.
-SHUT_AWAY = PRUNE | FORBIDDEN_SEGMENTS | SENSITIVE_SEGMENTS
+# Compared without case: macOS and Windows file systems usually ignore it, so a link to `.GIT`
+# reaches `.git` (#95 review 3).
+SHUT_AWAY = {s.casefold() for s in PRUNE | FORBIDDEN_SEGMENTS | SENSITIVE_SEGMENTS}
 
 
 def shut_away(real: str, within: str) -> bool:
     """True if the real path `real`, inside `within`, goes through a folder in SHUT_AWAY."""
-    return any(p in SHUT_AWAY for p in Path(os.path.relpath(real, within)).parts)
+    return any(p.casefold() in SHUT_AWAY for p in Path(os.path.relpath(real, within)).parts)
 
 
 # ...and only to files that look like memories: these suffixes, or the link's own file name.
@@ -192,14 +200,14 @@ def is_memory_path(rel: str, kind: str, config: dict | None = None) -> bool:
     """True if a relative POSIX path is a memory file for this satellite kind."""
     config = config or {}
     p = PurePosixPath(rel)
-    if p.is_absolute() or not p.parts or any(s in FORBIDDEN_SEGMENTS for s in p.parts):
+    if p.is_absolute() or not p.parts or any(s.casefold() in _FORBIDDEN_FOLDED for s in p.parts):
         return False
     if never_memory(rel, config):
         return False
     if kind != "global" and p.parts[0] == AUTO_MEMORY:
         return len(p.parts) > 1 and p.suffix == ".md"
     if kind != "global":
-        if any(s in PRUNE for s in p.parts[:-1]):
+        if any(s.casefold() in _PRUNE_FOLDED for s in p.parts[:-1]):
             return False
         if p.name in BASENAMES:
             return True
@@ -262,7 +270,7 @@ class Scan(NamedTuple):
 def _followable(target: Path, trel: str, name: str) -> str:
     """Why a global link to a non-memory file inside $HOME may NOT be followed ("" if it may)."""
     parts = PurePosixPath(trel).parts
-    if any(p in FORBIDDEN_SEGMENTS or p in SENSITIVE_SEGMENTS for p in parts):
+    if any(p.casefold() in _FORBIDDEN_FOLDED | _SENSITIVE_FOLDED for p in parts):  # `.SSH` is `.ssh` on macOS
         return f"symlink points into {trel}; not followed"
     if target.stat().st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH):
         return f"symlink points to {trel}, which is executable; not followed"
@@ -308,7 +316,7 @@ def classify_link(root: Path, full: Path, kind: str, config: dict | None = None
         spelled = spelled_target(root, full, target)
         if spelled and not is_memory_path(spelled, kind, config):
             spelled = None
-        if spelled and any(p in FORBIDDEN_SEGMENTS or p in SENSITIVE_SEGMENTS for p in PurePosixPath(trel).parts):
+        if spelled and any(p.casefold() in SHUT_AWAY for p in PurePosixPath(trel).parts):
             spelled = None
         if spelled or is_memory_path(trel, kind, config):
             named = spelled or trel
@@ -374,10 +382,14 @@ def followed_target(root: Path, full: Path, config: dict | None = None) -> str |
     return trel if mode == "follow" else None
 
 
+def home_walked(home: Path) -> list[str]:
+    """The folders scan walks in HOME by default (.claude/skills, .claude/commands, ...), as spelled."""
+    return [prefix for pat in _globs("global", {}) for prefix in [_static_prefix(pat)] if prefix and prefix != pat]
+
+
 def home_link_roots(home: Path) -> list[str]:
-    """Real paths of the folders scan walks in HOME by default (~/.claude/skills, ~/.claude/commands, ...)."""
-    return [os.path.realpath(Path(home) / prefix) for pat in _globs("global", {})
-            for prefix in [_static_prefix(pat)] if prefix and prefix != pat]
+    """Real paths of the folders scan walks in HOME by default."""
+    return [os.path.realpath(Path(home) / prefix) for prefix in home_walked(home)]
 
 
 def hidden_in_home(real: str, home: str, roots: list[str]) -> bool:
@@ -385,7 +397,7 @@ def hidden_in_home(real: str, home: str, roots: list[str]) -> bool:
     no folder scan walks there. A folder link may lead to ~/code/skill, not into ~/.config, which
     holds tokens (gh's hosts.yml) under names no list can cover (#95 review 2)."""
     parts = Path(os.path.relpath(real, home)).parts
-    if not any(p.startswith(".") for p in parts) and parts[:1] != ("Library",):
+    if not any(p.startswith(".") for p in parts) and [p.casefold() for p in parts[:1]] != ["library"]:
         return False
     return not any(real == r or real.startswith(r.rstrip(os.sep) + os.sep) for r in roots)
 

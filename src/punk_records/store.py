@@ -46,6 +46,7 @@ from .discover import (
     followed_target,
     hidden_in_home,
     home_link_roots,
+    home_walked,
     is_memory_path,
     local_path,
     never_memory,
@@ -409,9 +410,12 @@ def _linked_folder(root: Path, rel: str, missing_only: bool = False, walked: boo
         # a link that leads into version control data, a package folder or a sensitive folder, under
         # any name (#95 review 2): scan does not read there, and restore does not write there
         real = os.path.realpath(base.joinpath(*parts))
+        # in HOME, a link below a folder scan walks (a skill folder) may not lead into a hidden folder
+        # it does not walk; ~/.claude itself may still link to ~/.dotfiles/claude, as before
+        in_walked = not walked and any(link.startswith(w + "/") for w in home_walked(root))
         if below and not missing_only and (Path(real) == inside or inside in Path(real).parents) \
                 and (shut_away(real, str(inside))
-                     or not walked and hidden_in_home(real, str(inside), home_link_roots(root))):
+                     or in_walked and hidden_in_home(real, str(inside), home_link_roots(root))):
             return link, "blocked", (f"a link into {real}, a folder punk never reads or writes; "
                                      "refusing to write through it")
     return None

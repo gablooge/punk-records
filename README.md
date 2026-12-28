@@ -465,8 +465,10 @@ punk --agent acme/support session end --project ~/agents/support     # save, the
   (or auto memory folder, or `$HOME`), such as `.claude -> shared`, is read and restored under the
   link's path. A file reached both ways is synced once, under the path the store already has. Links
   are followed at most 3 deep and never in a loop, and never into `.git`, `node_modules` and other
-  build folders, or sensitive folders, whatever the link is called; in `$HOME` never into a hidden
-  folder punk does not walk itself, such as `~/.config`. A folder linked out of the project is
+  build folders, or sensitive folders, whatever the link is called (in any case: `.GIT` is `.git`
+  on macOS). In `$HOME` a link inside a folder punk walks, such as a skill folder, never leads into a
+  hidden folder punk does not walk itself (`~/.config`) or into `~/Library`; `~/.claude` itself may
+  still link to `~/.dotfiles/claude`. A folder linked out of the project is
   listed as blocked, and its files in the store are kept.
 - **Dotfiles work.** For global memories, a link such as `~/.claude/CLAUDE.md ->
   ~/dotfiles/claude/CLAUDE.md` is followed: the content is stored, and restores write through the
