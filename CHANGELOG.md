@@ -8,8 +8,9 @@
   them as deleted, so other machines saw them as removed and `restore --prune` deleted their copies,
   while restore listed the same folder as blocked. Now save keeps them and lists the folder as
   restore does (`blocked`, so `punk save` exits 1 as `punk restore` does), `punk sync` lists it once,
-  and nothing is read from or written to the folder it points to. A folder linked to another inside
-  the project still loses its files on save (#95) (#94)
+  and nothing is read from or written to the folder it points to. The copies stay in the store while
+  the link is there; to drop them, replace the link with a real folder, or `punk git rm` them and
+  `punk sync`. A folder linked to another inside the project still loses its files on save (#95) (#94)
 
 ## 0.8.2 - 2026-12-27
 
