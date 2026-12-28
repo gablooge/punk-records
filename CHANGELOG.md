@@ -15,11 +15,15 @@
   where punk looks (a skill folder linked to `~/code/skill`), is now read through, as restore already
   wrote through it. Save used to take the store's files behind it as deleted, so `restore --prune`
   deleted them on other machines, and never saved edits made there. Its files are saved under the
-  link's path, and a symlinked memory in it is recorded as the link spells it. A file that is also a
-  memory at its own path (`docs/CLAUDE.md` reached again through a link to `docs`) is synced once,
-  there: under the link it is neither saved, deleted nor restored on that machine, so another machine
-  with a real folder there keeps its own. A link back into a folder on its own path (a loop) is not
-  walked, and in HOME a link into a sensitive folder such as `~/.ssh` is not read (#95)
+  link's path, and a symlinked memory in it is recorded as the link spells it, an absolute target
+  included. A file that is also a memory at its own path (`.claude/CLAUDE.md` with `.claude` linked
+  to `shared`) is synced once, under the spelling the store already has, or at its own path when the
+  store has both or neither: the other spelling is neither saved, deleted nor restored on that
+  machine, so a folder turned into a link keeps its record and another machine with a real folder
+  there keeps its own. A link back into a folder on its own path (a loop) is not walked, links are
+  followed at most 3 deep, and in HOME a link into a sensitive folder such as `~/.ssh` is not read,
+  directly or through another link. A skill folder linked into a dot folder in HOME is read in full,
+  like any skill folder (#95)
 
 ## 0.8.2 - 2026-12-27
 

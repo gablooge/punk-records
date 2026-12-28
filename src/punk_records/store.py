@@ -280,6 +280,51 @@ def _files_under(root: Path) -> list[str]:
                   if p.is_file() and not p.is_symlink())
 
 
+def _spellings(pairs: dict[str, str], known: set[str]) -> tuple[set[str], set[str]]:
+    """Of the memories reached through a folder linked inside the satellite that are memories at their
+    own path too ({path through the link: own path}), which spelling is synced (#95). The one the store
+    already has, so a folder turned into a link keeps syncing under its old path and no second record
+    starts; the own path when the store has both or neither. Returns (link spellings synced, spellings
+    left alone: neither saved, deleted nor restored on this machine)."""
+    keep, held = set(), set()
+    by_own: dict[str, list[str]] = {}
+    for through, own in pairs.items():
+        by_own.setdefault(own, []).append(through)
+    for own, throughs in by_own.items():
+        kept = None if own in known else next((t for t in sorted(throughs) if t in known), None)
+        if kept:
+            keep.add(kept)
+            held.add(own)
+        held.update(t for t in throughs if t != kept)
+    return keep, held
+
+
+def _synced_spellings(root: Path, kind: str, cfg: dict, scanned, known: set[str], known_links: set[str]
+                      ) -> tuple[list[str], dict[str, str], frozenset]:
+    """The memories and symlinked memories save reads here, and what it leaves alone (scan's
+    duplicate folders in HOME, #63, and the spelling of a memory not synced, #95). A symlinked memory
+    reached two ways follows the same rule; when the store has neither spelling, it goes with the
+    spelling its file is synced under, so it never points at a path another machine does not have."""
+    links = {t: o for t, o in scanned.same.items() if local_path(root, t).is_symlink()}
+    files = {t: o for t, o in scanned.same.items() if t not in links}
+    keep, held = _spellings(files, known)
+    found = (set(scanned.files) - held) | keep
+    through = {}  # a symlinked memory's target as spelled through the link
+    for t in links:
+        mode, target, _ = classify_link(root, local_path(root, t), kind, cfg)
+        if mode == "link":
+            through[t] = target
+    kept_links, held_links = _spellings({t: o for t, o in links.items() if t in through}, known_links)
+    for t, o in links.items():  # neither spelling stored: with its file, kept under the link's spelling
+        if t in through and t not in known_links and o not in known_links and through[t] in keep:
+            kept_links.add(t)
+            held_links = (held_links - {t}) | {o}
+    local_links = {r: t for r, t in scanned.links.items() if r not in held_links}
+    local_links.update((t, through[t]) for t in kept_links)
+    dup = frozenset(scanned.duplicate_links | held | held_links | (set(links) - set(through)))
+    return sorted(found), dict(sorted(local_links.items())), dup
+
+
 def _prune_empty_dirs(start: Path, stop: Path) -> None:
     d = start
     while d != stop and d.is_dir() and not any(d.iterdir()):
@@ -817,8 +862,10 @@ class Store:
             kind = self._kind(sid)
             dest = self.records / sid
             scanned = scan(root, kind, cfg)
-            found, local_links = scanned.files, scanned.links
             synced = state["synced"].setdefault(sid, {})
+            found, local_links, dup = _synced_spellings(
+                root, kind, cfg, scanned, set(synced) | set(_files_under(dest)),
+                set(state["links"].get(sid, {})) | set(self._links(sid)))
             # a link to a deleted file that was synced is deleted below: one row for it is enough
             tracked = set(synced) | set(state["links"].get(sid, {}))
             actions.extend(Action("skipped", sid, rel, why) for rel, why in scanned.warnings
@@ -857,7 +904,7 @@ class Store:
                     synced[rel] = {"local": loc, "record": sha(out)}
             found_set = set(found)
             for rel in sorted(set(synced) - found_set - away):  # away: not here right now (#78)
-                if under(rel, scanned.duplicate_links):  # a link here; another machine may have it for real
+                if under(rel, dup):  # a link here (or #95's other spelling); another machine may have it for real
                     if not dry_run:
                         del synced[rel]
                     continue
@@ -885,7 +932,7 @@ class Store:
                         _prune_empty_dirs(target.parent, self.records)
                         synced.pop(rel, None)
             actions.extend(self._save_links(sid, local_links, state, force=force, dry_run=dry_run,
-                                            dup=scanned.duplicate_links, away=away))
+                                            dup=dup, away=away))
         if not dry_run:
             self.save_state(state)
             n = sum(a.kind in ("add", "update", "delete") for a in actions)
@@ -1086,9 +1133,13 @@ class Store:
                         shut[rel] = UNREADABLE_FILE
                 except OSError:  # PermissionError on 3.9 behind a folder that cannot be read
                     pass
-            # a memory reached through a folder linked inside the satellite is restored at its own
-            # path, not again through the link (#95)
-            dup = frozenset(r for r in recfiles if duplicate_of(root, r, kind, cfg))
+            # a memory, or symlinked memory, reached through a folder linked inside the satellite and
+            # at its own path is restored once, under the spelling save keeps (#95)
+            known = set(recfiles) | set(synced)
+            pairs = {r: o for r in known for o in [duplicate_of(root, r, kind, cfg)] if o}
+            known_links = set(self._links(sid)) | set(state["links"].get(sid, {}))
+            link_pairs = {r: o for r in known_links for o in [duplicate_of(root, r, kind, cfg)] if o}
+            dup = frozenset(_spellings(pairs, known)[1] | _spellings(link_pairs, known_links)[1])
             if kind == "global":  # never write through a linked folder that duplicates another (#63)
                 scanned = scan(root, kind, cfg)
                 dup = dup | scanned.duplicate_links
@@ -1377,13 +1428,16 @@ class Store:
                 out.append(Diff(sid, "", f"{root} not found on this machine\n"))
                 continue
             scanned = scan(root, kind, cfg)
-            local = set(scanned.files)
             stored = {r for r in _files_under(self.records / sid) if is_memory_path(r, kind, cfg)}
+            found, local_links, dup = _synced_spellings(
+                root, kind, cfg, scanned, stored | set(state["synced"].get(sid, {})),
+                set(state["links"].get(sid, {})) | set(self._links(sid)))
+            local = set(found)
             links = self._links(sid)
-            for r in sorted(local | stored | set(scanned.links) | set(links)):
-                if rel is not None and r != rel:
+            for r in sorted(local | stored | set(local_links) | set(links)):
+                if rel is not None and r != rel or under(r, dup):  # left alone here, as save does
                     continue
-                here, there = scanned.links.get(r), links.get(r)
+                here, there = local_links.get(r), links.get(r)
                 if here != there:
                     out.append(Diff(sid, r, f"symlink {sid}/{r}\n"
                                             f"  store: {'-> ' + there if there else '(none)'}\n"

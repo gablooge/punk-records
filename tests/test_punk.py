@@ -31,6 +31,7 @@ from punk_records.discover import (  # noqa: E402
     discover,
     is_memory_path,
     scan,
+    spelled_target,
 )
 from punk_records.mcp import handle  # noqa: E402
 from punk_records.store import NeedsAttention, PunkError, Store, normalize_remote  # noqa: E402
@@ -1422,6 +1423,131 @@ class TestSync(Base):
         (loopy / "x.md").write_text("- not a memory here\n")
         (loopy / ".claude").symlink_to(".", target_is_directory=True)
         self.assertEqual(scan(loopy).files, [])
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_a_memory_reached_two_ways_keeps_the_spelling_the_store_has(self):
+        """#95 review 1: a memory reached through a folder linked inside the satellite that is a memory
+        at its own path too is synced once, under the spelling the store already has (so `.claude`
+        turned into a link to `shared` keeps `.claude/CLAUDE.md`, the file agents read), or at its own
+        path when the store has both or neither; the other spelling is neither saved, deleted nor
+        restored. Checks run on the real path, and the walk does not go back up its own path."""
+        home = Path(os.environ["HOME"])
+        remote = self.tmp / "remote.git"
+        git("init", "-q", "--bare", str(remote), cwd=self.tmp)
+        app = self.project("app")
+        (app / ".claude").mkdir()
+        (app / ".claude/CLAUDE.md").write_text("- agents read me\n")
+        (app / "docs").mkdir()
+        (app / "docs/CLAUDE.md").write_text("- docs\n")
+        (app / "d2").mkdir()
+        (app / "d2/CLAUDE.md").write_text("- d2\n")
+        memory = auto_memory_dir(app)
+        for name in ("topics", "kept", "both"):
+            (memory / name).mkdir(parents=True)
+        (memory / "topics/t.md").write_text("- topic\n")
+        (memory / "both/u.md").write_text("- both\n")
+        (memory / "kept/u.md").write_text("- kept\n")
+        a = Store(self.tmp / "a")
+        a.init(machine="a", track_global=False)
+        a.git("remote", "add", "origin", str(remote))
+        sid = a.track(app)
+        a.sync()
+        b = Store(self.tmp / "b")
+        b.init(remote=str(remote), machine="b", track_global=False)
+        app_b = self.project("app_b")
+        b.track(app_b)
+        b.sync()
+
+        def records():
+            return sorted(p.relative_to(a.records / sid).as_posix() for p in (a.records / sid).rglob("*.md"))
+        before = records()
+        # A turns folders into links: .claude -> shared (only `.claude/CLAUDE.md` in the store),
+        # d2 -> docs (both spellings in the store), topics -> kept, both -> kept (u.md in both)
+        shutil.move(str(app / ".claude"), str(app / "shared"))
+        (app / ".claude").symlink_to("shared", target_is_directory=True)
+        shutil.rmtree(app / "d2")
+        (app / "d2").symlink_to("docs", target_is_directory=True)
+        (memory / "kept/t.md").write_text("- topic\n")
+        shutil.rmtree(memory / "topics")
+        (memory / "topics").symlink_to("kept", target_is_directory=True)
+        shutil.rmtree(memory / "both")
+        (memory / "both").symlink_to("kept", target_is_directory=True)
+        self.assertEqual(a.save(dry_run=True), [])
+        self.assertEqual(a.sync(), [])
+        self.assertEqual(records(), before)  # no second record: shared/CLAUDE.md, kept/t.md
+        self.assertEqual(b.sync(), [])
+        self.assertEqual([(x.kind, x.rel) for x in b.restore(prune=True)], [])
+        self.assertEqual((app_b / "d2/CLAUDE.md").read_text(), "- d2\n")
+        self.assertEqual(a.diff(), [])
+        # edits both ways reach the file agents read, on both machines
+        (app / ".claude/CLAUDE.md").write_text("- from a\n")
+        self.assertEqual([(x.kind, x.rel) for x in a.sync()], [("update", ".claude/CLAUDE.md")])
+        b.sync()
+        self.assertEqual((app_b / ".claude/CLAUDE.md").read_text(), "- from a\n")
+        (app_b / ".claude/CLAUDE.md").write_text("- from b\n")
+        b.sync()
+        self.assertEqual([(x.kind, x.rel) for x in a.sync()], [("update", ".claude/CLAUDE.md")])
+        self.assertEqual((app / "shared/CLAUDE.md").read_text(), "- from b\n")
+        # B, with a real d2, adds a symlinked memory there: the store has it only as d2/AGENTS.md, so
+        # A keeps that spelling (made through its d2 link), and no docs/AGENTS.md record starts
+        os.symlink("CLAUDE.md", app_b / "d2/AGENTS.md")
+        b.sync()
+        a.sync()
+        self.assertEqual(os.readlink(app / "docs/AGENTS.md"), "CLAUDE.md")
+        self.assertEqual(a._links(sid), {"d2/AGENTS.md": "d2/CLAUDE.md"})
+        self.assertEqual(a.sync(), [])
+        self.assertEqual(b.sync(), [])
+        # once the store has it at its own path too (B's real docs), A keeps that one: B retargeting
+        # its real d2/AGENTS.md is not restored through A's d2 link over docs/AGENTS.md
+        os.symlink("CLAUDE.md", app_b / "docs/AGENTS.md")
+        b.sync()
+        self.assertEqual(a.sync(), [])
+        os.unlink(app_b / "d2/AGENTS.md")
+        os.symlink("../docs/CLAUDE.md", app_b / "d2/AGENTS.md")
+        b.sync()
+        a.sync()
+        self.assertEqual([(x.kind, x.rel) for x in a.restore(prune=True)], [])
+        self.assertEqual(os.readlink(app / "docs/AGENTS.md"), "CLAUDE.md")
+        self.assertEqual(a.sync(), [])
+        self.assertEqual(b.sync(), [])
+        # a symlinked memory with an absolute target, through the linked folder
+        os.symlink(app / ".claude/CLAUDE.md", app / ".claude/AGENTS.md")
+        self.assertEqual([(x.kind, x.rel, x.note) for x in a.save(dry_run=True)],
+                         [("add", ".claude/AGENTS.md", "symlink -> .claude/CLAUDE.md")])
+        # spelled through the link only when that is the same file, and never leaving the satellite
+        (app / "shared/inner").mkdir()
+        (app / "in").symlink_to("shared/inner", target_is_directory=True)
+        os.symlink("../CLAUDE.md", app / "shared/inner/AGENTS.md")  # in/../CLAUDE.md is app/CLAUDE.md
+        (app / "CLAUDE.md").write_text("- the project's own\n")
+        self.assertIsNone(spelled_target(app, app / "in/AGENTS.md", app / "shared/CLAUDE.md"))
+        os.symlink(f"../../{app.name}/CLAUDE.md", app / "shared/inner/GEMINI.md")
+        self.assertIsNone(spelled_target(app, app / "in/GEMINI.md", app / "CLAUDE.md"))
+        # checks on the real path: a link into ~/.ssh through a skill folder linked there (a memory
+        # path as spelled) is no memory in HOME
+        (home / ".ssh").mkdir()
+        (home / ".ssh/notes.md").write_text("- key notes\n")
+        (home / ".claude/skills").mkdir(parents=True, exist_ok=True)
+        (home / ".claude/skills/s").symlink_to(home / ".ssh", target_is_directory=True)
+        os.symlink("skills/s/notes.md", home / ".claude/CLAUDE.md")
+        found = scan(home, "global")
+        self.assertNotIn(".claude/CLAUDE.md", found.files)
+        self.assertNotIn(".claude/CLAUDE.md", found.links)
+        # a link up its own path is not walked, and auto memory links follow only inside it
+        (app / "shared/rules").mkdir()
+        (app / "shared/rules/style.md").write_text("- style\n")
+        (app / "shared/rules/back").symlink_to("..", target_is_directory=True)
+        (memory / "proj").symlink_to(app, target_is_directory=True)
+        # links are followed at most LINK_DEPTH deep
+        for n in range(1, 5):
+            (app / f"q{n}").mkdir()
+            if n > 1:
+                (app / f"q{n - 1}/p{n}").symlink_to(f"../q{n}", target_is_directory=True)
+        (app / "p1").symlink_to("q1", target_is_directory=True)
+        found = scan(app)
+        self.assertIn("p1/p2/p3/p4", found.unwalked)
+        self.assertIn(".claude/rules/back", found.unwalked)
+        self.assertFalse([r for r in [*found.files, *found.same] if "/back/" in r])
+        self.assertFalse([r for r in [*found.files, *found.same] if r.startswith(f"{AUTO_MEMORY}/proj/")])
 
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_a_file_where_a_folder_belongs_is_left_as_it_is(self):
