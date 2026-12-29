@@ -1701,9 +1701,17 @@ class TestSync(Base):
         (home / ".SSH/notes.md").write_text("- key notes\n")
         (home / ".claude").mkdir(exist_ok=True)
         os.symlink(home / ".SSH/notes.md", home / ".claude/CLAUDE.md")
+        # a symlinked memory into a folder named `.GIT`, through a linked skill folder
+        (home / "dots2/.GIT").mkdir(parents=True)
+        (home / "dots2/.GIT/notes.md").write_text("- notes\n")
+        (home / ".claude/skills").mkdir(parents=True)
+        (home / ".claude/skills/gx").symlink_to(home / "dots2/.GIT", target_is_directory=True)
+        (home / ".claude/agents").mkdir()
+        os.symlink("../skills/gx/notes.md", home / ".claude/agents/g.md")
         found = scan(home, "global")
         self.assertNotIn(".claude/CLAUDE.md", found.files)
         self.assertNotIn(".claude/CLAUDE.md", found.followed)
+        self.assertNotIn(".claude/agents/g.md", found.links)
 
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_review_4_build_names_loops_and_dotfiles(self):
@@ -1718,8 +1726,12 @@ class TestSync(Base):
             (app / d).mkdir()
             (app / d / "CLAUDE.md").write_text(f"- {d}\n")
         os.symlink("Build/CLAUDE.md", app / "AGENTS.md")
+        (app / "bl").symlink_to("Build", target_is_directory=True)  # a link to `Build` is followed
         found = scan(app)
         self.assertLessEqual({"Build/CLAUDE.md", "Vendor/CLAUDE.md"}, set(found.files))
+        self.assertEqual(found.same.get("bl/CLAUDE.md"), "Build/CLAUDE.md")
+        os.unlink(app / "bl")
+        found = scan(app)
         self.assertEqual(found.links, {"AGENTS.md": "Build/CLAUDE.md"})
         store = Store(self.tmp / "store")
         store.init(machine="a", track_global=False)
@@ -1759,6 +1771,69 @@ class TestSync(Base):
         self.assertNotIn(".claude/agents/n.md", scan(home, "global").links)
 
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_restore_writes_through_no_folder_scan_does_not_walk(self):
+        """#95 review 5: restore judges a linked folder as scan does, against every folder on its path
+        and no more than LINK_DEPTH links deep. A loop of two links, a link to its own folder, or a
+        4th link in a chain is blocked: B's files stay in the store and on B, and nothing is written
+        anywhere in A's project."""
+        home = Path(os.environ["HOME"])
+        remote = self.tmp / "remote.git"
+        git("init", "-q", "--bare", str(remote), cwd=self.tmp)
+        app = self.project("app")
+        (app / ".claude/skills").mkdir(parents=True)
+        (app / "shared").mkdir()
+        (app / ".claude/skills/x").symlink_to("../../shared", target_is_directory=True)
+        (app / "shared/y").symlink_to("../.claude", target_is_directory=True)  # x/y is .claude again
+        (app / ".cursor/rules").mkdir(parents=True)
+        (app / ".cursor/rules/s").symlink_to(".", target_is_directory=True)
+        for n in range(1, 5):  # a/b/c/d: 4 links deep
+            (app / f"l{n}").mkdir()
+        (app / ".claude/skills/a").symlink_to("../../l1", target_is_directory=True)
+        for n, name in ((1, "b"), (2, "c"), (3, "d")):
+            (app / f"l{n}/{name}").symlink_to(f"../l{n + 1}", target_is_directory=True)
+        found = scan(app)
+        self.assertLessEqual({".claude/skills/x/y", ".cursor/rules/s", ".claude/skills/a/b/c/d"}, set(found.unwalked))
+        for rel, why in ((".claude/skills/x/y/settings.json", "a loop"),
+                         (".cursor/rules/s/mcp.json", "a loop"),
+                         (".claude/skills/a/b/c/d/run.sh", "4 links deep")):
+            got = _linked_folder(app, rel)
+            self.assertEqual(got[1], "blocked", rel)
+            self.assertIn(why, got[2])
+        self.assertIsNone(_linked_folder(app, ".claude/skills/a/b/c/run.sh"))  # 3 links: as scan reads
+        # a link back to where the link above it leads is a loop too
+        (app / "shared/z").symlink_to(".", target_is_directory=True)
+        self.assertIn(".claude/skills/x/z", scan(app).unwalked)
+        self.assertEqual(_linked_folder(app, ".claude/skills/x/z/f.md")[1], "blocked")
+        os.unlink(app / "shared/z")
+        a = Store(self.tmp / "a")
+        a.init(machine="a", track_global=False)
+        a.git("remote", "add", "origin", str(remote))
+        a.track(app)
+        a.sync()
+        b = Store(self.tmp / "b")
+        b.init(remote=str(remote), machine="b", track_global=False)
+        app_b = self.project("app_b")
+        b.track(app_b)
+        for rel in (".claude/skills/x/y/settings.json", ".claude/skills/a/b/c/d/run.sh"):
+            (app_b / rel).parent.mkdir(parents=True)
+            (app_b / rel).write_text("{}\n")
+        b.sync()
+        self.assertEqual(sorted((x.kind, x.rel) for x in a.sync()),
+                         [("blocked", ".claude/skills/a/b/c/d"), ("blocked", ".claude/skills/x/y")])
+        self.assertFalse((app / ".claude/settings.json").exists())
+        self.assertFalse((app / "l4/run.sh").exists())
+        self.assertEqual(b.sync(), [])
+        self.assertEqual(b.restore(prune=True), [])
+        self.assertTrue((app_b / ".claude/skills/x/y/settings.json").is_file())
+        # in HOME a skill folder linked into node_modules is blocked too, as scan skips it
+        (home / "code-m/node_modules").mkdir(parents=True)
+        (home / ".claude/skills").mkdir(parents=True)
+        (home / ".claude/skills/n").symlink_to(home / "code-m/node_modules", target_is_directory=True)
+        self.assertIn(".claude/skills/n", scan(home, "global").unwalked)
+        self.assertEqual(_linked_folder(home, ".claude/skills/n/x.md", walked=False)[:2],
+                         (".claude/skills/n", "blocked"))
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_claude_linked_into_a_hidden_dotfiles_folder_still_restores(self):
         """#95 review 3: ~/.claude (or ~/.gemini) linked to ~/.dotfiles/claude is a dotfiles setup punk
         supported before: the HOME rule for hidden folders is only for links below a folder scan walks,
@@ -1781,6 +1856,17 @@ class TestSync(Base):
                          [("update", ".claude/CLAUDE.md"), ("update", ".gemini/GEMINI.md")])
         self.assertEqual((home / ".dotfiles/claude/CLAUDE.md").read_text(), "- from b\n")
         self.assertEqual((home / ".dotfiles/gemini/GEMINI.md").read_text(), "- gem from b\n")
+        # ~/.claude itself is not counted as a link deep: three links below the skill folder are read
+        # and written, as scan reads them
+        for n in range(1, 4):
+            (home / f"h{n}").mkdir()
+        (home / "h3/SKILL.md").write_text("- deep\n")
+        (home / ".claude/skills").mkdir()
+        (home / ".claude/skills/a").symlink_to(home / "h1", target_is_directory=True)
+        (home / "h1/b").symlink_to("../h2", target_is_directory=True)
+        (home / "h2/c").symlink_to("../h3", target_is_directory=True)
+        self.assertIn(".claude/skills/a/b/c/SKILL.md", scan(home, "global").files)
+        self.assertIsNone(_linked_folder(home, ".claude/skills/a/b/c/SKILL.md", walked=False))
 
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_a_home_folder_turned_into_a_link_keeps_its_records(self):

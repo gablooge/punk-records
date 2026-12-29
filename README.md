@@ -468,8 +468,9 @@ punk --agent acme/support session end --project ~/agents/support     # save, the
   `.git` on macOS), `node_modules` or other build folders, whatever the link is called. In `$HOME`
   a link inside a folder punk walks, such as a skill folder, never leads into a hidden folder punk
   does not walk itself (`~/.config`) or into `~/Library`; `~/.claude` itself may still link to
-  `~/.dotfiles/claude`. A folder linked out of the project, or back to a folder on its own path (a
-  loop), is listed as blocked: nothing is written through it, and its files in the store are kept.
+  `~/.dotfiles/claude`. A folder linked out of the project, back to a folder on its own path (a
+  loop, also through other links), or more than 3 links deep is listed as blocked: nothing is
+  written through it, and its files in the store are kept.
 - **Dotfiles work.** For global memories, a link such as `~/.claude/CLAUDE.md ->
   ~/dotfiles/claude/CLAUDE.md` is followed: the content is stored, and restores write through the
   link into your dotfiles repo. Only non-executable Markdown/text files (or files with the same name

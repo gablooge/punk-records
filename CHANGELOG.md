@@ -29,10 +29,11 @@
   walk itself (`~/.config`, which holds tokens) or into `~/Library`; one linked to `~/code/skill` is
   read in full, like any skill folder, and `~/.claude` linked to `~/.dotfiles/claude` works as
   before (#95)
-- A folder link back to its own folder or one above it (a loop, `.cursor/rules/x -> ../..`) is
-  listed as blocked and never written through. Scan already skipped it, but restore wrote through
-  it, so a store change could put a file anywhere in the project, `.claude/settings.json` or
-  `.envrc` included (#95)
+- Restore writes through no linked folder that scan does not read: one leading back to a folder on
+  its own path (a loop, `.cursor/rules/x -> ../..`, or two links that lead back), or more than 3
+  links deep. It is listed as blocked. Scan already skipped these, but restore wrote through them,
+  so a store change could put a file anywhere in the project, `.claude/settings.json` or `.envrc`
+  included, and save then took B's files as deleted (#95)
 
 ## 0.8.2 - 2026-12-27
 

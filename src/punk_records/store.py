@@ -37,6 +37,7 @@ from .discover import (
     AUTO_MEMORY,
     DANGLING_LINK,
     HELD,
+    LINK_DEPTH,
     UNREADABLE,
     UNREADABLE_FILE,
     UNWRITABLE,
@@ -387,6 +388,9 @@ def _linked_folder(root: Path, rel: str, missing_only: bool = False, walked: boo
     chain = [(f, head, False) for f in (*reversed(base.parents), base)] if auto else []
     chain += [(base.joinpath(*parts[:i]), "/".join(((head,) if auto else ()) + parts[:i]), True)
               for i in range(1, len(parts) + 1)]
+    # what scan walks, it walks through: the real folders on the way, and how many links deep (#95)
+    on_the_way = [] if auto else [os.path.realpath(root)]
+    links_deep = 0
     for folder, link, below in chain:
         try:  # a file where a folder belongs, or a link to one (#80): writing below it would crash
             if folder.exists() and not folder.is_dir():  # a link to nothing is #78's case, below
@@ -396,6 +400,7 @@ def _linked_folder(root: Path, rel: str, missing_only: bool = False, walked: boo
         except OSError:  # defensive: unreadable_folder above has already listed a folder that
             pass         # cannot be entered, where 3.9 would raise PermissionError here
         if not folder.is_symlink():
+            on_the_way.append(os.path.realpath(folder))
             continue
         try:
             there = folder.exists()  # False for a loop (ELOOP)
@@ -410,22 +415,29 @@ def _linked_folder(root: Path, rel: str, missing_only: bool = False, walked: boo
         # a link that leads into version control data, a package folder or a sensitive folder, under
         # any name (#95 review 2): scan does not read there, and restore does not write there
         real = os.path.realpath(base.joinpath(*parts))
-        # a link back to its own folder or one above it (a loop, `.cursor/rules/x -> ../..`): scan does
-        # not walk it, and writing through it would put the store's files anywhere in the project,
-        # `.claude/settings.json` included (review 4, also on main)
-        if below and not missing_only and (resolved == Path(os.path.realpath(folder.parent))
-                                           or resolved in Path(os.path.realpath(folder.parent)).parents):
+        # a link back to a folder on its own path (a loop, `.cursor/rules/x -> ../..`, or two links
+        # `x -> ../shared` and `shared/y -> ../.claude`): scan does not walk it, and writing through it
+        # would put the store's files anywhere in the project, `.claude/settings.json` included
+        # (reviews 4 and 5, also on main)
+        if below and not missing_only and any(
+                str(resolved) == c or c.startswith(str(resolved).rstrip(os.sep) + os.sep) for c in on_the_way):
             return link, "blocked", (f"a link back to {resolved}, a folder on its own path (a loop); "
                                      "refusing to write through it")
         # in HOME, a link below a folder scan walks (a skill folder) may not lead into a hidden folder
         # it does not walk; ~/.claude itself may still link to ~/.dotfiles/claude or ~/src/build/claude,
         # as before, though never into version control data or a sensitive folder
         in_walked = not walked and any(link.startswith(w + "/") for w in home_walked(root))
+        if below and (walked or in_walked):  # scan follows links this deep, no deeper (LINK_DEPTH)
+            links_deep += 1
+            if links_deep > LINK_DEPTH and not missing_only:
+                return link, "blocked", (f"a link {links_deep} links deep; punk reads no further than "
+                                         f"{LINK_DEPTH}, so it does not write through it")
         if below and not missing_only and (Path(real) == inside or inside in Path(real).parents) \
                 and (shut_away(real, str(inside), pruned=walked or in_walked)
                      or in_walked and hidden_in_home(real, str(inside), home_link_roots(root))):
             return link, "blocked", (f"a link into {real}, a folder punk never reads or writes; "
                                      "refusing to write through it")
+        on_the_way.append(str(resolved))
     return None
 
 
