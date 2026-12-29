@@ -20,14 +20,19 @@
   to `shared`) is synced once, under the spelling the store already has, or at its own path when the
   store has both or neither: the other spelling is neither saved, deleted nor restored on that
   machine, so a folder turned into a link keeps its record and another machine with a real folder
-  there keeps its own. A link back into a folder on its own path (a loop) is not walked, and links
-  are followed at most 3 deep. A link is never followed, read or written through into a folder punk
-  never reads, whatever the link is called and in any case (`.GIT` is `.git` on macOS): `.git` (so
-  a store change cannot reach a project's hooks or config), `node_modules` and the other build
-  folders, and sensitive folders such as `.ssh` or `gcloud`, directly or through another link. In HOME a link inside a skill, command or
-  agent folder is not followed into a hidden folder punk does not walk itself (`~/.config`, which
-  holds tokens) or into `~/Library`; one linked to `~/code/skill` is read in full, like any skill
-  folder, and `~/.claude` linked to `~/.dotfiles/claude` works as before (#95)
+  there keeps its own. Links are followed at most 3 deep. A link is never followed, read or written
+  through into a folder punk never reads, whatever the link is called: `.git` and the other version
+  control folders and sensitive folders such as `.ssh` or `gcloud`, in any case (`.GIT` is `.git`
+  on macOS), so a store change cannot reach a project's hooks or config; and `node_modules` and the
+  other build folders scan skips, by name as before (`Build/CLAUDE.md` is still a memory). In HOME
+  a link inside a skill, command or agent folder is not followed into a hidden folder punk does not
+  walk itself (`~/.config`, which holds tokens) or into `~/Library`; one linked to `~/code/skill` is
+  read in full, like any skill folder, and `~/.claude` linked to `~/.dotfiles/claude` works as
+  before (#95)
+- A folder link back to its own folder or one above it (a loop, `.cursor/rules/x -> ../..`) is
+  listed as blocked and never written through. Scan already skipped it, but restore wrote through
+  it, so a store change could put a file anywhere in the project, `.claude/settings.json` or
+  `.envrc` included (#95)
 
 ## 0.8.2 - 2026-12-27
 

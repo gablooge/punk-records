@@ -125,7 +125,6 @@ MAX_BYTES = 1_000_000
 # (or another checkout path) restores it into its own folder.
 # The same, compared without case: on macOS and Windows `.GIT` is `.git` (#95 review 3).
 _FORBIDDEN_FOLDED = {s.casefold() for s in FORBIDDEN_SEGMENTS}
-_PRUNE_FOLDED = {s.casefold() for s in PRUNE}
 
 AUTO_MEMORY = "@claude-memory"
 
@@ -136,14 +135,21 @@ _SENSITIVE_FOLDED = {s.casefold() for s in SENSITIVE_SEGMENTS}
 
 # Folders punk never reads or writes through a link, whatever name the link has (#95 review 2): what
 # scan never walks into, version control data, and the sensitive folders above.
-# Compared without case: macOS and Windows file systems usually ignore it, so a link to `.GIT`
-# reaches `.git` (#95 review 3).
-SHUT_AWAY = {s.casefold() for s in PRUNE | FORBIDDEN_SEGMENTS | SENSITIVE_SEGMENTS}
+# Version control data and sensitive folders are compared without case, since macOS and Windows file
+# systems usually ignore it and a link to `.GIT` reaches `.git` (#95 review 3). The build folders scan
+# prunes are compared by name, as scan does: `Build` is a folder like any other (review 4).
+GUARDED = _FORBIDDEN_FOLDED | _SENSITIVE_FOLDED
 
 
-def shut_away(real: str, within: str) -> bool:
-    """True if the real path `real`, inside `within`, goes through a folder in SHUT_AWAY."""
-    return any(p.casefold() in SHUT_AWAY for p in Path(os.path.relpath(real, within)).parts)
+def guarded(part: str) -> bool:
+    """True for a version control or sensitive folder name, in any case."""
+    return part.casefold() in GUARDED
+
+
+def shut_away(real: str, within: str, pruned: bool = True) -> bool:
+    """True if the real path `real`, inside `within`, goes through a guarded folder or (with `pruned`)
+    a folder scan prunes."""
+    return any(guarded(p) or pruned and p in PRUNE for p in Path(os.path.relpath(real, within)).parts)
 
 
 # ...and only to files that look like memories: these suffixes, or the link's own file name.
@@ -207,7 +213,7 @@ def is_memory_path(rel: str, kind: str, config: dict | None = None) -> bool:
     if kind != "global" and p.parts[0] == AUTO_MEMORY:
         return len(p.parts) > 1 and p.suffix == ".md"
     if kind != "global":
-        if any(s.casefold() in _PRUNE_FOLDED for s in p.parts[:-1]):
+        if any(s in PRUNE for s in p.parts[:-1]):  # by name: `Build/CLAUDE.md` is a memory (review 4)
             return False
         if p.name in BASENAMES:
             return True
@@ -316,7 +322,7 @@ def classify_link(root: Path, full: Path, kind: str, config: dict | None = None
         spelled = spelled_target(root, full, target)
         if spelled and not is_memory_path(spelled, kind, config):
             spelled = None
-        if spelled and any(p.casefold() in SHUT_AWAY for p in PurePosixPath(trel).parts):
+        if spelled and any(guarded(p) or p in PRUNE for p in PurePosixPath(trel).parts):
             spelled = None
         if spelled or is_memory_path(trel, kind, config):
             named = spelled or trel
@@ -492,8 +498,8 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
             dirnames[:] = [d for d in dirnames if d not in PRUNE
                            and not (d == AUTO_MEMORY and Path(dirpath) == root)]
             if depth:  # under a link: no folder punk never reads, whatever is above it
-                unwalked.update(_shown(root, Path(dirpath) / d) for d in dirnames if d in SHUT_AWAY)
-                dirnames[:] = [d for d in dirnames if d not in SHUT_AWAY]
+                unwalked.update(_shown(root, Path(dirpath) / d) for d in dirnames if guarded(d) or d in PRUNE)
+                dirnames[:] = [d for d in dirnames if not (guarded(d) or d in PRUNE)]
             for d in dirnames:
                 link = os.path.join(dirpath, d)
                 if not os.path.islink(link):
@@ -520,8 +526,8 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
             for dirpath, dirnames, filenames in readable_walk(start, auto_shown):
                 if depth:
                     unwalked.update("/".join((AUTO_MEMORY, *(Path(dirpath) / d).relative_to(auto).parts))
-                                    for d in dirnames if d in SHUT_AWAY)
-                    dirnames[:] = [d for d in dirnames if d not in SHUT_AWAY]
+                                    for d in dirnames if guarded(d) or d in PRUNE)
+                    dirnames[:] = [d for d in dirnames if not (guarded(d) or d in PRUNE)]
                 for d in dirnames:
                     link = os.path.join(dirpath, d)
                     if not os.path.islink(link):

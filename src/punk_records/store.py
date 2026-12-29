@@ -410,11 +410,19 @@ def _linked_folder(root: Path, rel: str, missing_only: bool = False, walked: boo
         # a link that leads into version control data, a package folder or a sensitive folder, under
         # any name (#95 review 2): scan does not read there, and restore does not write there
         real = os.path.realpath(base.joinpath(*parts))
+        # a link back to its own folder or one above it (a loop, `.cursor/rules/x -> ../..`): scan does
+        # not walk it, and writing through it would put the store's files anywhere in the project,
+        # `.claude/settings.json` included (review 4, also on main)
+        if below and not missing_only and (resolved == Path(os.path.realpath(folder.parent))
+                                           or resolved in Path(os.path.realpath(folder.parent)).parents):
+            return link, "blocked", (f"a link back to {resolved}, a folder on its own path (a loop); "
+                                     "refusing to write through it")
         # in HOME, a link below a folder scan walks (a skill folder) may not lead into a hidden folder
-        # it does not walk; ~/.claude itself may still link to ~/.dotfiles/claude, as before
+        # it does not walk; ~/.claude itself may still link to ~/.dotfiles/claude or ~/src/build/claude,
+        # as before, though never into version control data or a sensitive folder
         in_walked = not walked and any(link.startswith(w + "/") for w in home_walked(root))
         if below and not missing_only and (Path(real) == inside or inside in Path(real).parents) \
-                and (shut_away(real, str(inside))
+                and (shut_away(real, str(inside), pruned=walked or in_walked)
                      or in_walked and hidden_in_home(real, str(inside), home_link_roots(root))):
             return link, "blocked", (f"a link into {real}, a folder punk never reads or writes; "
                                      "refusing to write through it")

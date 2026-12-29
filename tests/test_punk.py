@@ -1688,7 +1688,9 @@ class TestSync(Base):
         """#95 review 3, also on main: `.GIT/CLAUDE.md` is no memory path (a tampered store cannot
         have restore write into `.git` on macOS), and a dotfile link into `~/.SSH` is not followed."""
         self.assertFalse(is_memory_path(".GIT/CLAUDE.md", "project"))
-        self.assertFalse(is_memory_path("Node_Modules/pkg/CLAUDE.md", "project"))
+        # build folders are pruned by name, as on main: `Build/CLAUDE.md` is a memory (review 4)
+        self.assertTrue(is_memory_path("Build/CLAUDE.md", "project"))
+        self.assertFalse(is_memory_path("build/CLAUDE.md", "project"))
         self.assertTrue(is_memory_path("docs/CLAUDE.md", "project"))
         # a store's `include` pattern (a tampered punk.json) cannot reach it either
         wide = {"include": ["dots/*"]}
@@ -1702,6 +1704,59 @@ class TestSync(Base):
         found = scan(home, "global")
         self.assertNotIn(".claude/CLAUDE.md", found.files)
         self.assertNotIn(".claude/CLAUDE.md", found.followed)
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_review_4_build_names_loops_and_dotfiles(self):
+        """#95 review 4. Memories under `Build/` or `Vendor/` sync as on main; a folder link back to its
+        own folder or one above it is never written through (on main a store change planted the
+        project's `.claude/settings.json` through `.cursor/rules/x -> ../..`); `~/.claude` linked to
+        `~/src/build/claude` restores as on main; and a symlinked memory into `node_modules` through
+        a linked folder is not recorded."""
+        home = Path(os.environ["HOME"])
+        app = self.project("app")
+        for d in ("Build", "Vendor"):
+            (app / d).mkdir()
+            (app / d / "CLAUDE.md").write_text(f"- {d}\n")
+        os.symlink("Build/CLAUDE.md", app / "AGENTS.md")
+        found = scan(app)
+        self.assertLessEqual({"Build/CLAUDE.md", "Vendor/CLAUDE.md"}, set(found.files))
+        self.assertEqual(found.links, {"AGENTS.md": "Build/CLAUDE.md"})
+        store = Store(self.tmp / "store")
+        store.init(machine="a", track_global=False)
+        sid = store.track(app)
+        store.sync()
+        self.assertEqual(store.save(dry_run=True), [])
+        # a loop, as a tampered store or another machine's real folder would fill it
+        (app / ".cursor/rules").mkdir(parents=True)
+        (app / ".cursor/rules/x").symlink_to("../..", target_is_directory=True)
+        self.assertIn(".cursor/rules/x", scan(app).unwalked)
+        self.assertEqual(_linked_folder(app, ".cursor/rules/x/.claude/settings.json")[:2],
+                         (".cursor/rules/x", "blocked"))
+        planted = store.records / sid / ".cursor/rules/x/.envrc"
+        planted.parent.mkdir(parents=True)
+        planted.write_text("echo planted\n")
+        store.git("add", "-A")
+        store.git("commit", "-qm", "planted")
+        self.assertEqual([(x.kind, x.rel) for x in store.restore(prune=True)], [("blocked", ".cursor/rules/x")])
+        self.assertFalse((app / ".envrc").exists())
+        # HOME: ~/.claude linked under a build folder still restores; a link in a command folder into
+        # ~/.config does not
+        (home / "src/build/claude").mkdir(parents=True)
+        (home / ".claude").symlink_to(home / "src/build/claude", target_is_directory=True)
+        self.assertIsNone(_linked_folder(home, ".claude/CLAUDE.md", walked=False))
+        (home / ".config").mkdir()
+        (home / ".claude/commands").mkdir()
+        (home / ".claude/commands/c").symlink_to(home / ".config", target_is_directory=True)
+        self.assertEqual(_linked_folder(home, ".claude/commands/c/gh/hosts.yml", walked=False)[:2],
+                         (".claude/commands/c", "blocked"))
+        # a symlinked memory into node_modules through a linked skill folder is not recorded
+        (home / "code-n/node_modules").mkdir(parents=True)
+        (home / "code-n/node_modules/x.md").write_text("- dep\n")
+        (home / ".claude/skills").mkdir()
+        (home / ".claude/skills/n").symlink_to(home / "code-n/node_modules", target_is_directory=True)
+        (home / ".claude/agents").mkdir()
+        os.symlink("../skills/n/x.md", home / ".claude/agents/n.md")
+        self.assertNotIn(".claude/agents/n.md", scan(home, "global").links)
 
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_claude_linked_into_a_hidden_dotfiles_folder_still_restores(self):
