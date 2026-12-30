@@ -466,9 +466,9 @@ punk --agent acme/support session end --project ~/agents/support     # save, the
   link's path. A file reached both ways is synced once, under the path the store already has. Links
   are followed at most 3 deep, and never into `.git`, sensitive folders (in any case: `.GIT` is
   `.git` on macOS), `node_modules` or other build folders, whatever the link is called. In `$HOME`
-  a link inside a folder punk walks, such as a skill folder, never leads into a hidden folder punk
-  does not walk itself (`~/.config`) or into `~/Library`; `~/.claude` itself may still link to
-  `~/.dotfiles/claude`. A folder linked out of the project, back to a folder on its own path (a
+  a link inside a folder punk walks (a skill folder, or one added with `include`) never leads into a
+  hidden folder punk does not walk itself (`~/.config`) or into `~/Library`; `~/.claude` itself may
+  still link to `~/.dotfiles/claude`. A folder linked out of the project, back to a folder on its own path (a
   loop, also through other links), or more than 3 links deep is listed as blocked: nothing is
   written through it, and its files in the store are kept.
 - **Dotfiles work.** For global memories, a link such as `~/.claude/CLAUDE.md ->

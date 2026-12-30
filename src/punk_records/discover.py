@@ -388,14 +388,16 @@ def followed_target(root: Path, full: Path, config: dict | None = None) -> str |
     return trel if mode == "follow" else None
 
 
-def home_walked(home: Path) -> list[str]:
-    """The folders scan walks in HOME by default (.claude/skills, .claude/commands, ...), as spelled."""
-    return [prefix for pat in _globs("global", {}) for prefix in [_static_prefix(pat)] if prefix and prefix != pat]
+def home_walked(home: Path, config: dict | None = None) -> list[str]:
+    """The folders scan walks in HOME (.claude/skills, .claude/commands, ..., and those the store's
+    `include` adds), as spelled."""
+    return [prefix for pat in _globs("global", config or {}) for prefix in [_static_prefix(pat)]
+            if prefix and prefix != pat]
 
 
-def home_link_roots(home: Path) -> list[str]:
-    """Real paths of the folders scan walks in HOME by default."""
-    return [os.path.realpath(Path(home) / prefix) for prefix in home_walked(home)]
+def home_link_roots(home: Path, config: dict | None = None) -> list[str]:
+    """Real paths of the folders scan walks in HOME."""
+    return [os.path.realpath(Path(home) / prefix) for prefix in home_walked(home, config)]
 
 
 def hidden_in_home(real: str, home: str, roots: list[str]) -> bool:
@@ -419,7 +421,7 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
     unwalked: set[str] = set()
     same: dict[str, str] = {}  # memories reached through a linked folder that are memories at their own path
 
-    home_roots = home_link_roots(root) if kind == "global" else []
+    home_roots = home_link_roots(root, config) if kind == "global" else []
 
     def follow(link: str, within: str, chain: tuple) -> bool:
         """True if scan walks the linked folder `link`: one that stays `within` the satellite (#95),

@@ -1834,6 +1834,91 @@ class TestSync(Base):
                          (".claude/skills/n", "blocked"))
 
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_restore_and_scan_agree_in_every_folder_scan_walks(self):
+        """#95 review 6: restore's rules for links apply in every folder scan walks, a HOME folder the
+        store's `include` adds too (a 4th link, a link into node_modules or ~/.config are blocked, and
+        B keeps its files); a link to the project itself or to a folder above one on its way is a loop;
+        and only links below the walked folders count toward the depth, in HOME and in auto memory."""
+        home = Path(os.environ["HOME"])
+        app = self.project("app")
+        (app / "lp").symlink_to(".", target_is_directory=True)  # the project itself, at the top
+        self.assertIn("lp", scan(app).unwalked)
+        self.assertEqual(_linked_folder(app, "lp/f.md")[1], "blocked")
+        (app / "shared/d1/d2").mkdir(parents=True)
+        (app / ".claude/skills").mkdir(parents=True)
+        (app / ".claude/skills/x2").symlink_to("../../shared/d1/d2", target_is_directory=True)
+        (app / "shared/d1/d2/l").symlink_to("..", target_is_directory=True)  # above the target, not on the path
+        self.assertIn(".claude/skills/x2/l", scan(app).unwalked)
+        self.assertEqual(_linked_folder(app, ".claude/skills/x2/l/f.md")[1], "blocked")
+        # HOME: four links below a skill folder are one too many
+        for n in range(1, 5):
+            (home / f"k{n}").mkdir()
+        (home / ".claude/skills").mkdir(parents=True)
+        (home / ".claude/skills/a").symlink_to(home / "k1", target_is_directory=True)
+        for n, name in ((1, "b"), (2, "c"), (3, "d")):
+            (home / f"k{n}/{name}").symlink_to(f"../k{n + 1}", target_is_directory=True)
+        self.assertIn(".claude/skills/a/b/c/d", scan(home, "global").unwalked)
+        self.assertEqual(_linked_folder(home, ".claude/skills/a/b/c/d/f.md", walked=False)[1], "blocked")
+        # auto memory: ~/.claude linked to dotfiles does not count; three links below memory/ are read
+        shutil.move(str(home / ".claude"), str(home / "dots-claude"))
+        (home / ".claude").symlink_to(home / "dots-claude", target_is_directory=True)
+        memory = auto_memory_dir(app)
+        for n in range(1, 4):
+            (memory / f"m{n}").mkdir(parents=True)
+        (memory / "m3/t.md").write_text("- deep\n")
+        (memory / "p1").symlink_to("m1", target_is_directory=True)
+        (memory / "m1/p2").symlink_to("../m2", target_is_directory=True)
+        (memory / "m2/p3").symlink_to("../m3", target_is_directory=True)
+        self.assertIn(f"{AUTO_MEMORY}/p1/p2/p3/t.md", scan(app).same)
+        self.assertIsNone(_linked_folder(app, f"{AUTO_MEMORY}/p1/p2/p3/t.md"))
+        # a HOME folder added with `include`, with two stores
+        remote = self.tmp / "remote.git"
+        git("init", "-q", "--bare", str(remote), cwd=self.tmp)
+        a = Store(self.tmp / "a")
+        a.init(machine="a")
+        a.git("remote", "add", "origin", str(remote))
+        (a.root / "punk.json").write_text(json.dumps({"include": ["notes/*"], "exclude": []}))
+        a.git("add", "punk.json")
+        a.git("commit", "-qm", "include notes")
+        (home / "notes").mkdir()
+        for n in range(1, 5):
+            (home / f"n{n}").mkdir()
+        (home / "notes/a").symlink_to(home / "n1", target_is_directory=True)
+        for n, name in ((1, "b"), (2, "c"), (3, "d")):
+            (home / f"n{n}/{name}").symlink_to(f"../n{n + 1}", target_is_directory=True)
+        (home / "code/node_modules/pkg").mkdir(parents=True)
+        (home / "notes/nm").symlink_to(home / "code/node_modules/pkg", target_is_directory=True)
+        (home / ".config").mkdir(exist_ok=True)
+        (home / "notes/cf").symlink_to(home / ".config", target_is_directory=True)
+        a.sync()
+        cfg = a.config()
+        for folder in ("notes/a/b/c/d", "notes/nm", "notes/cf"):
+            self.assertIn(folder, scan(home, "global", cfg).unwalked)
+            self.assertEqual(_linked_folder(home, f"{folder}/f.md", walked=False, config=cfg)[1], "blocked")
+        # B has real folders there; A keeps out of them, and B keeps its files
+        planted = {"notes/a/b/c/d/plan.md": home / "n4/plan.md",
+                   "notes/nm/todo.md": home / "code/node_modules/pkg/todo.md",
+                   "notes/cf/gh/hosts.yml": home / ".config/gh/hosts.yml"}
+        for rel in planted:
+            (a.records / "global" / rel).parent.mkdir(parents=True, exist_ok=True)
+            (a.records / "global" / rel).write_text("- from b\n")
+        a.git("add", "-A")
+        a.git("commit", "-qm", "b's files")
+        rows = sorted((x.kind, x.rel) for x in a.restore(prune=True) if x.sat == "global")
+        self.assertEqual(rows, [("blocked", "notes/a/b/c/d"), ("blocked", "notes/cf"), ("blocked", "notes/nm")])
+        self.assertFalse([p for p in planted.values() if p.exists()])
+        self.assertEqual([x for x in a.save(dry_run=True) if x.kind == "delete"], [])
+        # a hidden folder the store's `include` walks is one a skill folder may link into
+        dots = {"include": [".mynotes/*"], "exclude": []}
+        (home / ".mynotes/z").mkdir(parents=True)
+        (home / ".mynotes/z/SKILL.md").write_text("- z\n")
+        (home / ".claude/skills/z").symlink_to(home / ".mynotes/z", target_is_directory=True)
+        found = scan(home, "global", dots)
+        self.assertEqual(found.same.get(".claude/skills/z/SKILL.md"), ".mynotes/z/SKILL.md")
+        self.assertNotIn(".claude/skills/z", found.unwalked)
+        self.assertIsNone(_linked_folder(home, ".claude/skills/z/SKILL.md", walked=False, config=dots))
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_claude_linked_into_a_hidden_dotfiles_folder_still_restores(self):
         """#95 review 3: ~/.claude (or ~/.gemini) linked to ~/.dotfiles/claude is a dotfiles setup punk
         supported before: the HOME rule for hidden folders is only for links below a folder scan walks,

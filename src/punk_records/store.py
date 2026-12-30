@@ -360,8 +360,8 @@ def _inside(root: Path, rel: str) -> bool:
     return parent == resolved_root or resolved_root in parent.parents
 
 
-def _linked_folder(root: Path, rel: str, missing_only: bool = False, walked: bool = True
-                   ) -> tuple[str, str, str] | None:
+def _linked_folder(root: Path, rel: str, missing_only: bool = False, walked: bool = True,
+                   config: dict | None = None) -> tuple[str, str, str] | None:
     """The folder on `rel`'s path that restore must not write through, as (folder, action kind, note):
     "skipped" for a link to a folder not on this machine (a drive not mounted, a folder not made yet,
     a loop) or a folder that cannot be read (#81), "blocked" for one that leaves `root`, since then
@@ -426,7 +426,7 @@ def _linked_folder(root: Path, rel: str, missing_only: bool = False, walked: boo
         # in HOME, a link below a folder scan walks (a skill folder) may not lead into a hidden folder
         # it does not walk; ~/.claude itself may still link to ~/.dotfiles/claude or ~/src/build/claude,
         # as before, though never into version control data or a sensitive folder
-        in_walked = not walked and any(link.startswith(w + "/") for w in home_walked(root))
+        in_walked = not walked and any(link.startswith(w + "/") for w in home_walked(root, config))
         if below and (walked or in_walked):  # scan follows links this deep, no deeper (LINK_DEPTH)
             links_deep += 1
             if links_deep > LINK_DEPTH and not missing_only:
@@ -434,7 +434,7 @@ def _linked_folder(root: Path, rel: str, missing_only: bool = False, walked: boo
                                          f"{LINK_DEPTH}, so it does not write through it")
         if below and not missing_only and (Path(real) == inside or inside in Path(real).parents) \
                 and (shut_away(real, str(inside), pruned=walked or in_walked)
-                     or in_walked and hidden_in_home(real, str(inside), home_link_roots(root))):
+                     or in_walked and hidden_in_home(real, str(inside), home_link_roots(root, config))):
             return link, "blocked", (f"a link into {real}, a folder punk never reads or writes; "
                                      "refusing to write through it")
         on_the_way.append(str(resolved))
@@ -463,13 +463,14 @@ def _cannot_remove(path: Path) -> bool:
 
 
 def _skip_linked(root: Path, rel: str, sid: str, skipped: set[str], actions: list,
-                 outside: bool = True, shut: dict | None = None) -> bool:
+                 outside: bool = True, shut: dict | None = None, config: dict | None = None) -> bool:
     """True if a folder on `rel`'s path is one restore must not touch (`_linked_folder`, or in
     `shut`: what scan could not reach, with its note), listed the first time. With `outside` False, a folder
     leaving the satellite is left to the caller."""
     shut = shut or {}
     listed = next((d for d in sorted(shut) if under(rel, (d,))), None)
-    linked = (listed, "skipped", shut[listed]) if listed else _linked_folder(root, rel, walked=sid != GLOBAL_ID)
+    linked = (listed, "skipped", shut[listed]) if listed else \
+        _linked_folder(root, rel, walked=sid != GLOBAL_ID, config=config)
     if linked is None or (linked[1] == "blocked" and not outside):
         return False
     folder, kind, note = linked
@@ -906,7 +907,7 @@ class Store:
             actions.extend(Action("skipped", sid, rel, why) for rel, why in scanned.warnings
                            if not (why == DANGLING_LINK and rel in tracked))
             away = self._away(sid, root, set(synced) - set(found), set(state["links"].get(sid, {}))
-                              - set(local_links), actions, scanned.unwalked)
+                              - set(local_links), actions, scanned.unwalked, cfg)
             for rel in found:
                 data = local_path(root, rel).read_bytes()
                 loc = sha(data)
@@ -976,7 +977,7 @@ class Store:
 
     @staticmethod
     def _away(sid: str, root: Path, gone: set[str], gone_links: set[str], actions: list,
-              unwalked: frozenset = frozenset()) -> set[str]:
+              unwalked: frozenset = frozenset(), config: dict | None = None) -> set[str]:
         """Of the files and symlinked memories saved before and not found now, those behind a folder
         that links to one not on this machine (a drive not mounted, dotfiles not checked out yet),
         behind one that cannot be read (#81), or behind one scan did not walk into that leaves the
@@ -992,11 +993,11 @@ class Store:
                 continue
             # a folder that leaves the satellite is read by save as before, but one not here below it
             # (a drive not mounted inside a ~/.claude linked out of HOME) still holds back
-            linked = _linked_folder(root, rel, missing_only=True, walked=sid != GLOBAL_ID)
+            linked = _linked_folder(root, rel, missing_only=True, walked=sid != GLOBAL_ID, config=config)
             if not linked and under(rel, unwalked):
                 # scan never read behind it, so its files were not seen, not deleted (#94); one that
                 # stays in the satellite is not held here
-                linked = _linked_folder(root, rel, walked=sid != GLOBAL_ID)
+                linked = _linked_folder(root, rel, walked=sid != GLOBAL_ID, config=config)
                 linked = linked if linked and linked[1] == "blocked" else None
             if linked:
                 away.add(rel)
@@ -1060,7 +1061,7 @@ class Store:
                 actions.append(Action("blocked", sid, rel, "symlink outside memory paths; refusing to create it"))
                 continue
             # behind a folder linked to one not here; one that leaves the satellite is blocked below
-            if any(_skip_linked(root, r, sid, skipped, actions, outside=False, shut=shut)
+            if any(_skip_linked(root, r, sid, skipped, actions, outside=False, shut=shut, config=cfg)
                    for r in (rel, rec) if r is not None):
                 continue
             if not _inside(root, rel) or (rec is not None and not _inside(root, rec)):
@@ -1193,7 +1194,7 @@ class Store:
                 if not is_memory_path(rel, kind, cfg):
                     actions.append(Action("blocked", sid, rel, "not a memory path; refusing to write it"))
                     continue
-                if _skip_linked(root, rel, sid, skipped, actions, shut=shut):
+                if _skip_linked(root, rel, sid, skipped, actions, shut=shut, config=cfg):
                     continue  # writing through it would crash or leave the satellite
                 rdata = (self.records / sid / rel).read_bytes()
                 rec = sha(rdata)
@@ -1265,7 +1266,7 @@ class Store:
                     if not dry_run:         # stop tracking it, never delete the local copy
                         del synced[rel]
                     continue
-                if _skip_linked(root, rel, sid, skipped, actions, shut=shut):
+                if _skip_linked(root, rel, sid, skipped, actions, shut=shut, config=cfg):
                     continue  # never delete, or stop tracking, a file behind such a folder
                 dst = local_path(root, rel)
                 if dst.is_symlink() and not (kind == "global" and followed_target(root, dst, cfg)):

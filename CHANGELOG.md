@@ -25,10 +25,10 @@
   control folders and sensitive folders such as `.ssh` or `gcloud`, in any case (`.GIT` is `.git`
   on macOS), so a store change cannot reach a project's hooks or config; and `node_modules` and the
   other build folders scan skips, by name as before (`Build/CLAUDE.md` is still a memory). In HOME
-  a link inside a skill, command or agent folder is not followed into a hidden folder punk does not
-  walk itself (`~/.config`, which holds tokens) or into `~/Library`; one linked to `~/code/skill` is
-  read in full, like any skill folder, and `~/.claude` linked to `~/.dotfiles/claude` works as
-  before (#95)
+  a link inside a skill, command or agent folder (or one added with `include`) is not followed into
+  a hidden folder punk does not walk itself (`~/.config`, which holds tokens) or into `~/Library`;
+  one linked to `~/code/skill` is read in full, like any skill folder, and `~/.claude` linked to
+  `~/.dotfiles/claude` works as before (#95)
 - Restore writes through no linked folder that scan does not read: one leading back to a folder on
   its own path (a loop, `.cursor/rules/x -> ../..`, or two links that lead back), or more than 3
   links deep. It is listed as blocked. Scan already skipped these, but restore wrote through them,
