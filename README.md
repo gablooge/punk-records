@@ -464,13 +464,17 @@ punk --agent acme/support session end --project ~/agents/support     # save, the
 - **Linked folders inside are read through.** A folder linked to another folder in the same project
   (or auto memory folder, or `$HOME`), such as `.claude -> shared`, is read and restored under the
   link's path. A file reached both ways is synced once, under the path the store already has. Links
-  are followed at most 3 deep, and never into `.git`, sensitive folders (in any case: `.GIT` is
-  `.git` on macOS), `node_modules` or other build folders, whatever the link is called. In `$HOME`
-  a link inside a folder punk walks (a skill folder, or one added with `include`) never leads into a
-  hidden folder punk does not walk itself (`~/.config`) or into `~/Library`; `~/.claude` itself may
-  still link to `~/.dotfiles/claude`. A folder linked out of the project, back to a folder on its own path (a
-  loop, also through other links), or more than 3 links deep is listed as blocked: nothing is
-  written through it, and its files in the store are kept.
+  are followed at most 3 deep, and scan never follows one into `.git`, sensitive folders (in any
+  case: `.GIT` is `.git` on macOS), `node_modules` or other build folders, whatever the link is
+  called. In `$HOME` scan does not follow a link inside a folder punk walks (a skill folder, or one
+  added with `include`) into a hidden folder punk does not walk itself (`~/.config`) or into
+  `~/Library`; `~/.claude` itself may still link to `~/.dotfiles/claude`. Restore never writes a
+  file whose real folder is one of those. A folder linked out of the project, back to a folder on
+  its own path (a loop, also through other links), or more than 3 links deep is listed as blocked:
+  nothing is written through it, and its files in the store are kept. Restore checks the real
+  folder a file lands in, not where each link on the way leads, so a link into one of those folders
+  that holds a second link leading somewhere allowed is still written through
+  ([#102](https://github.com/gablooge/punk-records/issues/102)).
 - **Dotfiles work.** For global memories, a link such as `~/.claude/CLAUDE.md ->
   ~/dotfiles/claude/CLAUDE.md` is followed: the content is stored, and restores write through the
   link into your dotfiles repo. Only non-executable Markdown/text files (or files with the same name
