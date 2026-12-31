@@ -401,12 +401,12 @@ def _linked_folder(root: Path, rel: str, missing_only: bool = False, walked: boo
                 return link, "skipped", f"{what}, not a folder; left as it is"
         except OSError:  # defensive: unreadable_folder above has already listed a folder that
             pass         # cannot be entered, where 3.9 would raise PermissionError here
+        # below a followed link scan skips version control, sensitive and build folders by name, a
+        # link so named too, so it never reads what lies behind one; restore does not write there (#102)
+        if links_deep and not missing_only and (guarded(folder.name) or folder.name in PRUNE):
+            return link, "blocked", (f"{folder.name} below a linked folder, a folder punk never "
+                                     "reads; refusing to write through it")
         if not folder.is_symlink():
-            # below a followed link scan skips version control, sensitive and build folders by name,
-            # so it never reads a link inside one; restore does not write through it either (#102)
-            if links_deep and not missing_only and (guarded(folder.name) or folder.name in PRUNE):
-                return link, "blocked", (f"{folder.name} below a linked folder, a folder punk never "
-                                         "reads; refusing to write through it")
             on_the_way.append(os.path.realpath(folder))
             continue
         try:

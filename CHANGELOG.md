@@ -36,9 +36,9 @@
 - Restore judges each linked folder by where the link leads, as scan does, not only by the real
   folder a file lands in. A link into `.git`, `node_modules` or a hidden HOME folder that holds a
   second link leading somewhere allowed (`.claude/skills/x -> ~/.dots/x` with `~/.dots/x/y ->
-  ~/code/y`), or a link inside a real build or sensitive folder below one, is now listed
-  as blocked. Scan never read behind it, but restore wrote through it, so save then took the file as
-  deleted and `restore --prune` removed it on other machines (#102)
+  ~/code/y`), or a link inside a build or sensitive folder (or a link named like one) below any
+  followed link, is now listed as blocked. Scan never read behind it, but restore wrote through it,
+  so save then took the file as deleted and `restore --prune` removed it on other machines (#102)
 - Restore no longer writes through a linked folder that leads back to a folder on its own path (a
   loop, `.cursor/rules/x -> ../..`, or two links that lead back), or lies more than 3 links deep.
   It is listed as blocked. Scan already skipped these, but restore wrote through them, so a store

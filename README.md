@@ -478,8 +478,8 @@ punk --agent acme/support session end --project ~/agents/support     # save, the
   into one of the folders above that a link may not lead into is listed as blocked: nothing is
   written through it, and its files in the store are kept. Restore judges each link by where it
   leads, as scan does, so a second link inside such a folder that leads somewhere allowed does not
-  get a file written through it either, nor does a link inside a real build or sensitive folder
-  below such a link.
+  get a file written through it either. Below a link inside a folder punk walks, nothing is written
+  through a version control, sensitive or build folder, or through a link named like one.
 - **Dotfiles work.** For global memories, a link such as `~/.claude/CLAUDE.md ->
   ~/dotfiles/claude/CLAUDE.md` is followed: the content is stored, and restores write through the
   link into your dotfiles repo. Only non-executable Markdown/text files (or files with the same name
