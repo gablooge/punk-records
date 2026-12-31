@@ -32,9 +32,13 @@
   a link inside a skill, command or agent folder (or one added with `include`) is not followed into
   a hidden folder punk does not walk itself (`~/.config`, which holds tokens) or into `~/Library`;
   one linked to `~/code/skill` is read in full, like any skill folder, and `~/.claude` linked to
-  `~/.dotfiles/claude` works as before. Restore still judges a link by the real folder a file lands
-  in, so a link into one of those folders that holds a second link leading elsewhere is written
-  through while scan does not read it, tracked in #102 (#95)
+  `~/.dotfiles/claude` works as before (#95)
+- Restore judges each linked folder by where the link leads, as scan does, not only by the real
+  folder a file lands in. A link into `.git`, `node_modules` or a hidden HOME folder that holds a
+  second link leading somewhere allowed (`.claude/skills/x -> ~/.dots/x` with `~/.dots/x/y ->
+  ~/code/y`), or a link inside a build or sensitive folder (or a link named like one) below a
+  link inside a folder punk walks, is now listed as blocked. Scan never read behind it, but restore wrote through it,
+  so save then took the file as deleted and `restore --prune` removed it on other machines (#102)
 - Restore no longer writes through a linked folder that leads back to a folder on its own path (a
   loop, `.cursor/rules/x -> ../..`, or two links that lead back), or lies more than 3 links deep.
   It is listed as blocked. Scan already skipped these, but restore wrote through them, so a store

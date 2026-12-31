@@ -1921,6 +1921,93 @@ class TestSync(Base):
         self.assertIsNone(_linked_folder(home, ".claude/skills/z/SKILL.md", walked=False, config=dots))
 
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_a_second_link_does_not_lead_restore_through_a_refused_folder(self):
+        """#102: restore judges each link by where it leads, as scan does, and not only by the real
+        folder a file lands in. A link into .git, node_modules or a hidden HOME folder that holds a
+        second link leading somewhere allowed is blocked, as is a link inside a real build folder below
+        a followed link: scan reads neither, so writing through them made save delete B's files."""
+        home = Path(os.environ["HOME"])
+        app = self.project("app")
+        (app / "docs").mkdir()
+        (app / ".claude/skills").mkdir(parents=True)
+        for name, into in (("nm", "node_modules"), ("vc", ".git")):
+            (app / into / "x").mkdir(parents=True, exist_ok=True)
+            (app / into / "x/y").symlink_to("../../docs", target_is_directory=True)
+            (app / f".claude/skills/{name}").symlink_to(f"../../{into}/x", target_is_directory=True)
+        for into in ("node_modules", "gcloud"):  # a real build or sensitive folder below a followed link
+            (app / "shared" / into).mkdir(parents=True)
+            (app / "shared" / into / "y").symlink_to("../../docs", target_is_directory=True)
+        (app / "shared/.aws").symlink_to("../docs", target_is_directory=True)  # a link named like one
+        (app / "shared/.GNUPG").symlink_to("../docs", target_is_directory=True)  # in any case, as scan
+        (app / "shared/Build").mkdir()  # build names by name only, as scan: Build is read and written
+        (app / "shared/Build/CLAUDE.md").write_text("- build notes\n")
+        (app / "vault/gcloud").mkdir(parents=True)  # a link straight into a sensitive folder, then out
+        (app / "vault/gcloud/y").symlink_to("../../docs", target_is_directory=True)
+        (app / ".claude/skills/gc").symlink_to("../../vault/gcloud", target_is_directory=True)
+        (app / ".claude/skills/gcloud").mkdir()  # not below a link: scan reads it, as before
+        (app / ".claude/skills/gcloud/SKILL.md").write_text("- g\n")
+        (app / ".claude/skills/sh").symlink_to("../../shared", target_is_directory=True)
+        (app / "docs/CLAUDE.md").write_text("- docs\n")
+        found = scan(app)
+        self.assertLessEqual({".claude/skills/nm", ".claude/skills/vc"}, set(found.unwalked))
+        self.assertFalse({f for f in found.files if "/y/" in f})  # nothing read behind a second link
+        for rel in (".claude/skills/nm/y/CLAUDE.md", ".claude/skills/vc/y/CLAUDE.md",
+                    ".claude/skills/sh/node_modules/y/CLAUDE.md", ".claude/skills/sh/gcloud/y/CLAUDE.md",
+                    ".claude/skills/sh/.aws/CLAUDE.md", ".claude/skills/sh/.GNUPG/CLAUDE.md",
+                    ".claude/skills/gc/y/CLAUDE.md"):
+            self.assertEqual(_linked_folder(app, rel)[1], "blocked", rel)
+            self.assertIsNone(_linked_folder(app, rel, missing_only=True), rel)  # nothing missing here
+        self.assertIsNone(_linked_folder(app, ".claude/skills/sh/CLAUDE.md"))  # the allowed link still is
+        self.assertEqual(found.same.get(".claude/skills/sh/Build/CLAUDE.md"), "shared/Build/CLAUDE.md")
+        self.assertIsNone(_linked_folder(app, ".claude/skills/sh/Build/CLAUDE.md"))
+        self.assertIn(".claude/skills/gcloud/SKILL.md", found.files)
+        self.assertIsNone(_linked_folder(app, ".claude/skills/gcloud/SKILL.md"))
+        # HOME: a skill folder linked into a hidden folder or node_modules, a second link back out
+        (home / ".dots/x").mkdir(parents=True)
+        (home / "code/node_modules/w").mkdir(parents=True)
+        (home / "code/y").mkdir(parents=True)
+        (home / ".claude/skills").mkdir(parents=True)
+        (home / ".claude/skills/x").symlink_to(home / ".dots/x", target_is_directory=True)
+        (home / ".dots/x/y").symlink_to(home / "code/y", target_is_directory=True)
+        (home / ".claude/skills/w").symlink_to(home / "code/node_modules/w", target_is_directory=True)
+        (home / "code/node_modules/w/y").symlink_to(home / "code/y", target_is_directory=True)
+        (home / "code/x").mkdir()
+        (home / ".claude/skills/cx").symlink_to(home / "code/x", target_is_directory=True)
+        (home / "code/x/gcloud").symlink_to(home / "code/y", target_is_directory=True)  # named like one
+        cfg = {"include": ["notes/*"], "exclude": []}
+        (home / "notes").mkdir()
+        (home / ".claude/skills/s").mkdir()
+        (home / "notes/claude").symlink_to(home / ".claude", target_is_directory=True)  # hidden, holds a skill folder
+        unwalked = set(scan(home, "global", cfg).unwalked)
+        self.assertLessEqual({".claude/skills/x", ".claude/skills/w", "notes/claude"}, unwalked)
+        self.assertNotIn(".claude/skills/cx/gcloud/notes.md", scan(home, "global", cfg).files)
+        for rel in (".claude/skills/x/y/notes.md", ".claude/skills/w/y/notes.md", "notes/claude/skills/s/f.md",
+                    ".claude/skills/cx/gcloud/notes.md"):
+            self.assertEqual(_linked_folder(home, rel, walked=False, config=cfg)[1], "blocked", rel)
+        # two machines: B has real folders at .claude/skills/x/y; A blocks the link and B keeps its file
+        remote = self.tmp / "remote.git"
+        git("init", "-q", "--bare", str(remote), cwd=self.tmp)
+        a = Store(self.tmp / "a")
+        a.init(machine="a")
+        a.git("remote", "add", "origin", str(remote))
+        a.sync()
+        b_home = self.tmp / "home_b"
+        (b_home / ".claude/skills/x/y").mkdir(parents=True)
+        (b_home / ".claude/skills/x/y/notes.md").write_text("- b's notes\n")
+        with unittest.mock.patch.dict(os.environ, {"HOME": str(b_home)}):
+            b = Store(self.tmp / "b")
+            b.init(remote=str(remote), machine="b")
+            b.sync()
+        rows = [(x.kind, x.rel) for x in a.sync() if x.sat == "global" and "skills/x" in x.rel]
+        self.assertEqual(rows, [("blocked", ".claude/skills/x")])
+        self.assertFalse((home / "code/y/notes.md").exists())
+        self.assertEqual([x for x in a.sync() if x.kind == "delete"], [])
+        with unittest.mock.patch.dict(os.environ, {"HOME": str(b_home)}):
+            self.assertEqual([x for x in b.sync() if x.kind in ("delete", "stale")], [])
+            self.assertEqual([x for x in b.restore(prune=True) if x.kind == "delete"], [])
+        self.assertEqual((b_home / ".claude/skills/x/y/notes.md").read_text(), "- b's notes\n")
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_claude_linked_into_a_hidden_dotfiles_folder_still_restores(self):
         """#95 review 3: ~/.claude (or ~/.gemini) linked to ~/.dotfiles/claude is a dotfiles setup punk
         supported before: the HOME rule for hidden folders is only for links below a folder scan walks,
