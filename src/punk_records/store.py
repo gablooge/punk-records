@@ -38,6 +38,7 @@ from .discover import (
     DANGLING_LINK,
     HELD,
     LINK_DEPTH,
+    PRUNE,
     UNREADABLE,
     UNREADABLE_FILE,
     UNWRITABLE,
@@ -45,6 +46,7 @@ from .discover import (
     classify_link,
     duplicate_of,
     followed_target,
+    guarded,
     hidden_in_home,
     home_link_roots,
     home_walked,
@@ -400,6 +402,11 @@ def _linked_folder(root: Path, rel: str, missing_only: bool = False, walked: boo
         except OSError:  # defensive: unreadable_folder above has already listed a folder that
             pass         # cannot be entered, where 3.9 would raise PermissionError here
         if not folder.is_symlink():
+            # below a followed link scan skips version control, sensitive and build folders by name,
+            # so it never reads a link inside one; restore does not write through it either (#102)
+            if links_deep and not missing_only and (guarded(folder.name) or folder.name in PRUNE):
+                return link, "blocked", (f"{folder.name} below a linked folder, a folder punk never "
+                                         "reads; refusing to write through it")
             on_the_way.append(os.path.realpath(folder))
             continue
         try:
@@ -432,11 +439,14 @@ def _linked_folder(root: Path, rel: str, missing_only: bool = False, walked: boo
             if links_deep > LINK_DEPTH and not missing_only:
                 return link, "blocked", (f"a link {links_deep} links deep; punk reads no further than "
                                          f"{LINK_DEPTH}, so it does not write through it")
-        if below and not missing_only and (Path(real) == inside or inside in Path(real).parents) \
-                and (shut_away(real, str(inside), pruned=walked or in_walked)
-                     or in_walked and hidden_in_home(real, str(inside), home_link_roots(root, config))):
-            return link, "blocked", (f"a link into {real}, a folder punk never reads or writes; "
-                                     "refusing to write through it")
+        # judged by where the link itself leads, as scan's follow() judges it, and by the real folder
+        # the file lands in: a second link inside a refused folder may lead somewhere allowed (#102)
+        for into in (str(resolved), real):
+            if below and not missing_only and (Path(into) == inside or inside in Path(into).parents) \
+                    and (shut_away(into, str(inside), pruned=walked or in_walked)
+                         or in_walked and hidden_in_home(into, str(inside), home_link_roots(root, config))):
+                return link, "blocked", (f"a link into {into}, a folder punk never reads or writes; "
+                                         "refusing to write through it")
         on_the_way.append(str(resolved))
     return None
 

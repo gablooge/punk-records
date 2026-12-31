@@ -473,12 +473,13 @@ punk --agent acme/support session end --project ~/agents/support     # save, the
   folder named by `include`) is read wherever it leads in `$HOME`, so `~/.claude` may still link to
   `~/.dotfiles/claude` or `~/src/build/claude`. Restore writes global memories through it except
   into version control and sensitive folders, where it is listed as blocked; auto memory under
-  `~/.claude` is written wherever `~/.claude` leads, as before. A folder linked out of the project, back to a folder on its own path (a loop,
-  also through other links), or more than 3 links deep is listed as blocked: nothing is written
-  through it, and its files in the store are kept. Restore checks the real folder a file lands in,
-  not where each link on the way leads, so a link into one of those folders that holds a second
-  link leading somewhere allowed is still written through
-  ([#102](https://github.com/gablooge/punk-records/issues/102)).
+  `~/.claude` is written wherever `~/.claude` leads, as before. A folder linked out of the project,
+  back to a folder on its own path (a loop, also through other links), more than 3 links deep, or
+  into one of the folders above that a link may not lead into is listed as blocked: nothing is
+  written through it, and its files in the store are kept. Restore judges each link by where it
+  leads, as scan does, so a second link inside such a folder that leads somewhere allowed does not
+  get a file written through it either, nor does a link inside a real build or sensitive folder
+  below such a link.
 - **Dotfiles work.** For global memories, a link such as `~/.claude/CLAUDE.md ->
   ~/dotfiles/claude/CLAUDE.md` is followed: the content is stored, and restores write through the
   link into your dotfiles repo. Only non-executable Markdown/text files (or files with the same name

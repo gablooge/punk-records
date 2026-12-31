@@ -36,11 +36,11 @@ These guarantees must always hold. Breaking any of them is a vulnerability:
    memories are written through it except into version control and sensitive folders, and auto
    memory under `~/.claude` is written wherever `~/.claude` leads (into
    `projects/<key>/memory/` only), so a user who links `~/.claude` into `.git` or `.ssh` gets
-   auto memory written there. Restore checks the real folder a file lands in, not each link's own target: a
-   link into a refused folder that holds a second link leading elsewhere is written through, which
-   can lose files across machines
-   ([#102](https://github.com/gablooge/punk-records/issues/102)). A tampered store,
-   bundle or `punk.json` must not be able to plant git hooks, scripts or other files.
+   auto memory written there. These rules judge each link by where it leads and also the real
+   folder a file lands in, so a second link inside a refused folder does not lead a write through
+   it, and below a link inside a folder punk walks no write passes through a real version
+   control, sensitive or build folder. A tampered store, bundle or `punk.json` must not be able to plant git hooks,
+   scripts or other files.
 2. **Recreated symlinks stay inside.** Links restored from the store only point from one memory
    file to another inside the same project.
 3. **Secrets are scanned before storage.** `save` and `append` check text for API keys, private
