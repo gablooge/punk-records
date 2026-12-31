@@ -1938,6 +1938,9 @@ class TestSync(Base):
             (app / "shared" / into).mkdir(parents=True)
             (app / "shared" / into / "y").symlink_to("../../docs", target_is_directory=True)
         (app / "shared/.aws").symlink_to("../docs", target_is_directory=True)  # a link named like one
+        (app / "shared/.GNUPG").symlink_to("../docs", target_is_directory=True)  # in any case, as scan
+        (app / "shared/Build").mkdir()  # build names by name only, as scan: Build is read and written
+        (app / "shared/Build/CLAUDE.md").write_text("- build notes\n")
         (app / "vault/gcloud").mkdir(parents=True)  # a link straight into a sensitive folder, then out
         (app / "vault/gcloud/y").symlink_to("../../docs", target_is_directory=True)
         (app / ".claude/skills/gc").symlink_to("../../vault/gcloud", target_is_directory=True)
@@ -1950,10 +1953,13 @@ class TestSync(Base):
         self.assertFalse({f for f in found.files if "/y/" in f})  # nothing read behind a second link
         for rel in (".claude/skills/nm/y/CLAUDE.md", ".claude/skills/vc/y/CLAUDE.md",
                     ".claude/skills/sh/node_modules/y/CLAUDE.md", ".claude/skills/sh/gcloud/y/CLAUDE.md",
-                    ".claude/skills/sh/.aws/CLAUDE.md", ".claude/skills/gc/y/CLAUDE.md"):
+                    ".claude/skills/sh/.aws/CLAUDE.md", ".claude/skills/sh/.GNUPG/CLAUDE.md",
+                    ".claude/skills/gc/y/CLAUDE.md"):
             self.assertEqual(_linked_folder(app, rel)[1], "blocked", rel)
             self.assertIsNone(_linked_folder(app, rel, missing_only=True), rel)  # nothing missing here
         self.assertIsNone(_linked_folder(app, ".claude/skills/sh/CLAUDE.md"))  # the allowed link still is
+        self.assertEqual(found.same.get(".claude/skills/sh/Build/CLAUDE.md"), "shared/Build/CLAUDE.md")
+        self.assertIsNone(_linked_folder(app, ".claude/skills/sh/Build/CLAUDE.md"))
         self.assertIn(".claude/skills/gcloud/SKILL.md", found.files)
         self.assertIsNone(_linked_folder(app, ".claude/skills/gcloud/SKILL.md"))
         # HOME: a skill folder linked into a hidden folder or node_modules, a second link back out
