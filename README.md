@@ -461,6 +461,24 @@ punk --agent acme/support session end --project ~/agents/support     # save, the
   and the link is recorded in `satellites/<id>.json`, then recreated on other machines. Only links
   that resolve to a memory file inside the same project are recorded. Links that point outside the
   project are never followed. `punk scan` and `punk save` warn about them instead.
+- **Linked folders inside are read through.** A folder linked to another folder in the same project
+  (or auto memory folder, or `$HOME`), such as `.claude -> shared`, is read and restored under the
+  link's path. A file reached both ways is synced once, under the path the store already has. Links
+  are followed at most 3 deep. A link inside a folder punk walks (a project, auto memory, a skill
+  folder in `$HOME`, or a folder below one added with `include`) is never followed into `.git` or a
+  sensitive folder (in any case: `.GIT` is `.git` on macOS), `node_modules` or another build
+  folder, whatever it is called, and, in `$HOME`, into a hidden folder punk does not walk itself
+  (`~/.config`) or into `~/Library`; restore never writes a file whose real folder is one of those
+  through such a link. A folder in `$HOME` that is itself a link (`~/.claude`, `~/.gemini`, or a
+  folder named by `include`) is read wherever it leads in `$HOME`, so `~/.claude` may still link to
+  `~/.dotfiles/claude` or `~/src/build/claude`. Restore writes global memories through it except
+  into version control and sensitive folders, where it is listed as blocked; auto memory under
+  `~/.claude` is written wherever `~/.claude` leads, as before. A folder linked out of the project, back to a folder on its own path (a loop,
+  also through other links), or more than 3 links deep is listed as blocked: nothing is written
+  through it, and its files in the store are kept. Restore checks the real folder a file lands in,
+  not where each link on the way leads, so a link into one of those folders that holds a second
+  link leading somewhere allowed is still written through
+  ([#102](https://github.com/gablooge/punk-records/issues/102)).
 - **Dotfiles work.** For global memories, a link such as `~/.claude/CLAUDE.md ->
   ~/dotfiles/claude/CLAUDE.md` is followed: the content is stored, and restores write through the
   link into your dotfiles repo. Only non-executable Markdown/text files (or files with the same name
@@ -480,7 +498,8 @@ example) can rely on its layout, described in
   file is blocked by default. You can pass `--redact` to store it with secrets replaced, or put
   `punk:allow` on a line to mark a false positive.
 - **Restricted writes.** `restore` only writes paths that match the memory patterns. It never writes
-  into `.git/`, outside the project, through `..`, or through an existing symlink. Recreated symlinks
+  into `.git/`, outside the project, through `..`, or through an existing symlink other than a linked
+  folder that stays inside (see above). Recreated symlinks
   must point from one memory path to another inside the project, so a tampered store or bundle can't
   plant hooks or scripts in your repos.
 - **Keep the remote private.** Memories describe your code and habits. On a host you do not trust,

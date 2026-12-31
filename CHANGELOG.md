@@ -10,7 +10,36 @@
   restore does (`blocked`, so `punk save` exits 1 as `punk restore` does), `punk sync` lists it once,
   and nothing is read from or written to the folder it points to. The copies stay in the store while
   the link is there; to drop them, replace the link with a real folder, or `punk git rm` them and
-  `punk sync`. A folder linked to another inside the project still loses its files on save (#95) (#94)
+  `punk sync` (#94)
+- A folder linked to another inside the project (`.claude` linked to `shared/`), or inside HOME below
+  where punk looks (a skill folder linked to `~/code/skill`), is now read through, as restore already
+  wrote through it. Save used to take the store's files behind it as deleted, so `restore --prune`
+  deleted them on other machines, and never saved edits made there. Its files are saved under the
+  link's path, and a symlinked memory in it is recorded as the link spells it, an absolute target
+  included. A file that is also a memory at its own path (`.claude/CLAUDE.md` with `.claude` linked
+  to `shared`) is synced once, under the spelling the store already has, or at its own path when the
+  store has both or neither: the other spelling is neither saved, deleted nor restored on that
+  machine, so a folder turned into a link keeps its record and another machine with a real folder
+  there keeps its own. Links are followed at most 3 deep. A link inside a folder punk walks is
+  never followed or read, and restore never writes a file through it, into a folder punk never
+  reads, whatever the link is called: `.git` and the other version control folders and sensitive
+  folders such as `.ssh` or `gcloud`, in any case (`.GIT` is `.git` on macOS), so a store change
+  cannot reach a project's hooks or config; and `node_modules` and the other build folders scan
+  skips, by name as before (`Build/CLAUDE.md` is still a memory). A HOME folder that is itself a
+  link (`~/.claude`, or a folder named by `include`) is read wherever it leads in HOME, as before;
+  restore now refuses global memories through it into version control and sensitive folders, and
+  still writes auto memory under `~/.claude` wherever `~/.claude` leads. In HOME
+  a link inside a skill, command or agent folder (or one added with `include`) is not followed into
+  a hidden folder punk does not walk itself (`~/.config`, which holds tokens) or into `~/Library`;
+  one linked to `~/code/skill` is read in full, like any skill folder, and `~/.claude` linked to
+  `~/.dotfiles/claude` works as before. Restore still judges a link by the real folder a file lands
+  in, so a link into one of those folders that holds a second link leading elsewhere is written
+  through while scan does not read it, tracked in #102 (#95)
+- Restore no longer writes through a linked folder that leads back to a folder on its own path (a
+  loop, `.cursor/rules/x -> ../..`, or two links that lead back), or lies more than 3 links deep.
+  It is listed as blocked. Scan already skipped these, but restore wrote through them, so a store
+  change could put a file anywhere in the project, `.claude/settings.json` or `.envrc` included,
+  and save then took B's files as deleted (#95)
 
 ## 0.8.2 - 2026-12-27
 

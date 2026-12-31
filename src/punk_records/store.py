@@ -37,17 +37,24 @@ from .discover import (
     AUTO_MEMORY,
     DANGLING_LINK,
     HELD,
+    LINK_DEPTH,
     UNREADABLE,
     UNREADABLE_FILE,
     UNWRITABLE,
     auto_memory_dir,
     classify_link,
+    duplicate_of,
     followed_target,
+    hidden_in_home,
+    home_link_roots,
+    home_walked,
     is_memory_path,
     local_path,
     never_memory,
     readable_file,
     scan,
+    shut_away,
+    spelled_target,
     under,
     unreadable_folder,
 )
@@ -278,6 +285,51 @@ def _files_under(root: Path) -> list[str]:
                   if p.is_file() and not p.is_symlink())
 
 
+def _spellings(pairs: dict[str, str], known: set[str]) -> tuple[set[str], set[str]]:
+    """Of the memories reached through a folder linked inside the satellite that are memories at their
+    own path too ({path through the link: own path}), which spelling is synced (#95). The one the store
+    already has, so a folder turned into a link keeps syncing under its old path and no second record
+    starts; the own path when the store has both or neither. Returns (link spellings synced, spellings
+    left alone: neither saved, deleted nor restored on this machine)."""
+    keep, held = set(), set()
+    by_own: dict[str, list[str]] = {}
+    for through, own in pairs.items():
+        by_own.setdefault(own, []).append(through)
+    for own, throughs in by_own.items():
+        kept = None if own in known else next((t for t in sorted(throughs) if t in known), None)
+        if kept:
+            keep.add(kept)
+            held.add(own)
+        held.update(t for t in throughs if t != kept)
+    return keep, held
+
+
+def _synced_spellings(root: Path, kind: str, cfg: dict, scanned, known: set[str], known_links: set[str]
+                      ) -> tuple[list[str], dict[str, str], frozenset]:
+    """The memories and symlinked memories save reads here, and what it leaves alone (scan's
+    duplicate folders in HOME, #63, and the spelling of a memory not synced, #95). A symlinked memory
+    reached two ways follows the same rule; when the store has neither spelling, it goes with the
+    spelling its file is synced under, so it never points at a path another machine does not have."""
+    links = {t: o for t, o in scanned.same.items() if local_path(root, t).is_symlink()}
+    files = {t: o for t, o in scanned.same.items() if t not in links}
+    keep, held = _spellings(files, known)
+    found = (set(scanned.files) - held) | keep
+    through = {}  # a symlinked memory's target as spelled through the link
+    for t in links:
+        mode, target, _ = classify_link(root, local_path(root, t), kind, cfg)
+        if mode == "link":
+            through[t] = target
+    kept_links, held_links = _spellings({t: o for t, o in links.items() if t in through}, known_links)
+    for t, o in links.items():  # neither spelling stored: with its file, kept under the link's spelling
+        if t in through and t not in known_links and o not in known_links and through[t] in keep:
+            kept_links.add(t)
+            held_links = (held_links - {t}) | {o}
+    local_links = {r: t for r, t in scanned.links.items() if r not in held_links}
+    local_links.update((t, through[t]) for t in kept_links)
+    dup = frozenset(scanned.duplicate_links | held | held_links | (set(links) - set(through)))
+    return sorted(found), dict(sorted(local_links.items())), dup
+
+
 def _prune_empty_dirs(start: Path, stop: Path) -> None:
     d = start
     while d != stop and d.is_dir() and not any(d.iterdir()):
@@ -308,8 +360,8 @@ def _inside(root: Path, rel: str) -> bool:
     return parent == resolved_root or resolved_root in parent.parents
 
 
-def _linked_folder(root: Path, rel: str, missing_only: bool = False, walked: bool = True
-                   ) -> tuple[str, str, str] | None:
+def _linked_folder(root: Path, rel: str, missing_only: bool = False, walked: bool = True,
+                   config: dict | None = None) -> tuple[str, str, str] | None:
     """The folder on `rel`'s path that restore must not write through, as (folder, action kind, note):
     "skipped" for a link to a folder not on this machine (a drive not mounted, a folder not made yet,
     a loop) or a folder that cannot be read (#81), "blocked" for one that leaves `root`, since then
@@ -336,6 +388,9 @@ def _linked_folder(root: Path, rel: str, missing_only: bool = False, walked: boo
     chain = [(f, head, False) for f in (*reversed(base.parents), base)] if auto else []
     chain += [(base.joinpath(*parts[:i]), "/".join(((head,) if auto else ()) + parts[:i]), True)
               for i in range(1, len(parts) + 1)]
+    # what scan walks, it walks through: the real folders on the way, and how many links deep (#95)
+    on_the_way = [] if auto else [os.path.realpath(root)]
+    links_deep = 0
     for folder, link, below in chain:
         try:  # a file where a folder belongs, or a link to one (#80): writing below it would crash
             if folder.exists() and not folder.is_dir():  # a link to nothing is #78's case, below
@@ -345,6 +400,7 @@ def _linked_folder(root: Path, rel: str, missing_only: bool = False, walked: boo
         except OSError:  # defensive: unreadable_folder above has already listed a folder that
             pass         # cannot be entered, where 3.9 would raise PermissionError here
         if not folder.is_symlink():
+            on_the_way.append(os.path.realpath(folder))
             continue
         try:
             there = folder.exists()  # False for a loop (ELOOP)
@@ -356,6 +412,32 @@ def _linked_folder(root: Path, rel: str, missing_only: bool = False, walked: boo
         resolved, inside = Path(os.path.realpath(folder)), Path(os.path.realpath(base))
         if below and not missing_only and resolved != inside and inside not in resolved.parents:
             return link, "blocked", f"a link to {resolved}, outside {base}; refusing to write through it"
+        # a link that leads into version control data, a package folder or a sensitive folder, under
+        # any name (#95 review 2): scan does not read there, and restore does not write there
+        real = os.path.realpath(base.joinpath(*parts))
+        # a link back to a folder on its own path (a loop, `.cursor/rules/x -> ../..`, or two links
+        # `x -> ../shared` and `shared/y -> ../.claude`): scan does not walk it, and writing through it
+        # would put the store's files anywhere in the project, `.claude/settings.json` included
+        # (reviews 4 and 5, also on main)
+        if below and not missing_only and any(
+                str(resolved) == c or c.startswith(str(resolved).rstrip(os.sep) + os.sep) for c in on_the_way):
+            return link, "blocked", (f"a link back to {resolved}, a folder on its own path (a loop); "
+                                     "refusing to write through it")
+        # in HOME, a link below a folder scan walks (a skill folder) may not lead into a hidden folder
+        # it does not walk; ~/.claude itself may still link to ~/.dotfiles/claude or ~/src/build/claude,
+        # as before, though never into version control data or a sensitive folder
+        in_walked = not walked and any(link.startswith(w + "/") for w in home_walked(root, config))
+        if below and (walked or in_walked):  # scan follows links this deep, no deeper (LINK_DEPTH)
+            links_deep += 1
+            if links_deep > LINK_DEPTH and not missing_only:
+                return link, "blocked", (f"a link {links_deep} links deep; punk reads no further than "
+                                         f"{LINK_DEPTH}, so it does not write through it")
+        if below and not missing_only and (Path(real) == inside or inside in Path(real).parents) \
+                and (shut_away(real, str(inside), pruned=walked or in_walked)
+                     or in_walked and hidden_in_home(real, str(inside), home_link_roots(root, config))):
+            return link, "blocked", (f"a link into {real}, a folder punk never reads or writes; "
+                                     "refusing to write through it")
+        on_the_way.append(str(resolved))
     return None
 
 
@@ -381,13 +463,14 @@ def _cannot_remove(path: Path) -> bool:
 
 
 def _skip_linked(root: Path, rel: str, sid: str, skipped: set[str], actions: list,
-                 outside: bool = True, shut: dict | None = None) -> bool:
+                 outside: bool = True, shut: dict | None = None, config: dict | None = None) -> bool:
     """True if a folder on `rel`'s path is one restore must not touch (`_linked_folder`, or in
     `shut`: what scan could not reach, with its note), listed the first time. With `outside` False, a folder
     leaving the satellite is left to the caller."""
     shut = shut or {}
     listed = next((d for d in sorted(shut) if under(rel, (d,))), None)
-    linked = (listed, "skipped", shut[listed]) if listed else _linked_folder(root, rel, walked=sid != GLOBAL_ID)
+    linked = (listed, "skipped", shut[listed]) if listed else \
+        _linked_folder(root, rel, walked=sid != GLOBAL_ID, config=config)
     if linked is None or (linked[1] == "blocked" and not outside):
         return False
     folder, kind, note = linked
@@ -401,12 +484,15 @@ OUTSIDE = "<outside>"
 
 
 def _local_link(root: Path, rel: str) -> str | None:
-    """Where the symlink at root/rel points (root-relative), OUTSIDE, or None if it is no symlink."""
+    """Where the symlink at root/rel points (root-relative), OUTSIDE, or None if it is no symlink.
+    Spelled as the link spells it when that is the same file through a folder linked inside the
+    satellite, as scan records it (#95)."""
     full = root / rel
     if not full.is_symlink():
         return None
     try:
-        return full.resolve().relative_to(root.resolve()).as_posix()
+        target = full.resolve()
+        return spelled_target(root, full, target) or target.relative_to(root.resolve()).as_posix()
     except (ValueError, OSError, RuntimeError):
         return OUTSIDE
 
@@ -812,14 +898,16 @@ class Store:
             kind = self._kind(sid)
             dest = self.records / sid
             scanned = scan(root, kind, cfg)
-            found, local_links = scanned.files, scanned.links
             synced = state["synced"].setdefault(sid, {})
+            found, local_links, dup = _synced_spellings(
+                root, kind, cfg, scanned, set(synced) | set(_files_under(dest)),
+                set(state["links"].get(sid, {})) | set(self._links(sid)))
             # a link to a deleted file that was synced is deleted below: one row for it is enough
             tracked = set(synced) | set(state["links"].get(sid, {}))
             actions.extend(Action("skipped", sid, rel, why) for rel, why in scanned.warnings
                            if not (why == DANGLING_LINK and rel in tracked))
             away = self._away(sid, root, set(synced) - set(found), set(state["links"].get(sid, {}))
-                              - set(local_links), actions, scanned.unwalked)
+                              - set(local_links), actions, scanned.unwalked, cfg)
             for rel in found:
                 data = local_path(root, rel).read_bytes()
                 loc = sha(data)
@@ -852,7 +940,7 @@ class Store:
                     synced[rel] = {"local": loc, "record": sha(out)}
             found_set = set(found)
             for rel in sorted(set(synced) - found_set - away):  # away: not here right now (#78)
-                if under(rel, scanned.duplicate_links):  # a link here; another machine may have it for real
+                if under(rel, dup):  # a link here (or #95's other spelling); another machine may have it for real
                     if not dry_run:
                         del synced[rel]
                     continue
@@ -880,7 +968,7 @@ class Store:
                         _prune_empty_dirs(target.parent, self.records)
                         synced.pop(rel, None)
             actions.extend(self._save_links(sid, local_links, state, force=force, dry_run=dry_run,
-                                            dup=scanned.duplicate_links, away=away))
+                                            dup=dup, away=away))
         if not dry_run:
             self.save_state(state)
             n = sum(a.kind in ("add", "update", "delete") for a in actions)
@@ -889,7 +977,7 @@ class Store:
 
     @staticmethod
     def _away(sid: str, root: Path, gone: set[str], gone_links: set[str], actions: list,
-              unwalked: frozenset = frozenset()) -> set[str]:
+              unwalked: frozenset = frozenset(), config: dict | None = None) -> set[str]:
         """Of the files and symlinked memories saved before and not found now, those behind a folder
         that links to one not on this machine (a drive not mounted, dotfiles not checked out yet),
         behind one that cannot be read (#81), or behind one scan did not walk into that leaves the
@@ -905,11 +993,11 @@ class Store:
                 continue
             # a folder that leaves the satellite is read by save as before, but one not here below it
             # (a drive not mounted inside a ~/.claude linked out of HOME) still holds back
-            linked = _linked_folder(root, rel, missing_only=True, walked=sid != GLOBAL_ID)
+            linked = _linked_folder(root, rel, missing_only=True, walked=sid != GLOBAL_ID, config=config)
             if not linked and under(rel, unwalked):
                 # scan never read behind it, so its files were not seen, not deleted (#94); one that
                 # stays in the satellite is not held here
-                linked = _linked_folder(root, rel, walked=sid != GLOBAL_ID)
+                linked = _linked_folder(root, rel, walked=sid != GLOBAL_ID, config=config)
                 linked = linked if linked and linked[1] == "blocked" else None
             if linked:
                 away.add(rel)
@@ -973,7 +1061,7 @@ class Store:
                 actions.append(Action("blocked", sid, rel, "symlink outside memory paths; refusing to create it"))
                 continue
             # behind a folder linked to one not here; one that leaves the satellite is blocked below
-            if any(_skip_linked(root, r, sid, skipped, actions, outside=False, shut=shut)
+            if any(_skip_linked(root, r, sid, skipped, actions, outside=False, shut=shut, config=cfg)
                    for r in (rel, rec) if r is not None):
                 continue
             if not _inside(root, rel) or (rec is not None and not _inside(root, rec)):
@@ -1081,15 +1169,22 @@ class Store:
                         shut[rel] = UNREADABLE_FILE
                 except OSError:  # PermissionError on 3.9 behind a folder that cannot be read
                     pass
+            # a memory, or symlinked memory, reached through a folder linked inside the satellite and
+            # at its own path is restored once, under the spelling save keeps (#95)
+            known = set(recfiles) | set(synced)
+            pairs = {r: o for r in known for o in [duplicate_of(root, r, kind, cfg)] if o}
+            known_links = set(self._links(sid)) | set(state["links"].get(sid, {}))
+            link_pairs = {r: o for r in known_links for o in [duplicate_of(root, r, kind, cfg)] if o}
+            dup = frozenset(_spellings(pairs, known)[1] | _spellings(link_pairs, known_links)[1])
             if kind == "global":  # never write through a linked folder that duplicates another (#63)
                 scanned = scan(root, kind, cfg)
-                dup = scanned.duplicate_links
+                dup = dup | scanned.duplicate_links
                 # in HOME only scan knows which folders it lists (#81): restore leaves those alone too
                 shut.update((rel, why) for rel, why in scanned.warnings if why in HELD)
-                for rel in [r for r in recfiles if under(r, dup)]:
-                    recfiles.remove(rel)
-                    if not dry_run:
-                        synced.pop(rel, None)
+            for rel in [r for r in recfiles if under(r, dup)]:
+                recfiles.remove(rel)
+                if not dry_run:
+                    synced.pop(rel, None)
             skipped: set[str] = set()  # folders on the path restore does not write through
             actions.extend(self._restore_links(sid, root, kind, cfg, state, recfiles, force=force,
                                                prune=prune, dry_run=dry_run, dup=dup, skipped=skipped,
@@ -1099,7 +1194,7 @@ class Store:
                 if not is_memory_path(rel, kind, cfg):
                     actions.append(Action("blocked", sid, rel, "not a memory path; refusing to write it"))
                     continue
-                if _skip_linked(root, rel, sid, skipped, actions, shut=shut):
+                if _skip_linked(root, rel, sid, skipped, actions, shut=shut, config=cfg):
                     continue  # writing through it would crash or leave the satellite
                 rdata = (self.records / sid / rel).read_bytes()
                 rec = sha(rdata)
@@ -1171,7 +1266,7 @@ class Store:
                     if not dry_run:         # stop tracking it, never delete the local copy
                         del synced[rel]
                     continue
-                if _skip_linked(root, rel, sid, skipped, actions, shut=shut):
+                if _skip_linked(root, rel, sid, skipped, actions, shut=shut, config=cfg):
                     continue  # never delete, or stop tracking, a file behind such a folder
                 dst = local_path(root, rel)
                 if dst.is_symlink() and not (kind == "global" and followed_target(root, dst, cfg)):
@@ -1369,13 +1464,16 @@ class Store:
                 out.append(Diff(sid, "", f"{root} not found on this machine\n"))
                 continue
             scanned = scan(root, kind, cfg)
-            local = set(scanned.files)
             stored = {r for r in _files_under(self.records / sid) if is_memory_path(r, kind, cfg)}
+            found, local_links, dup = _synced_spellings(
+                root, kind, cfg, scanned, stored | set(state["synced"].get(sid, {})),
+                set(state["links"].get(sid, {})) | set(self._links(sid)))
+            local = set(found)
             links = self._links(sid)
-            for r in sorted(local | stored | set(scanned.links) | set(links)):
-                if rel is not None and r != rel:
+            for r in sorted(local | stored | set(local_links) | set(links)):
+                if rel is not None and r != rel or under(r, dup):  # left alone here, as save does
                     continue
-                here, there = scanned.links.get(r), links.get(r)
+                here, there = local_links.get(r), links.get(r)
                 if here != there:
                     out.append(Diff(sid, r, f"symlink {sid}/{r}\n"
                                             f"  store: {'-> ' + there if there else '(none)'}\n"

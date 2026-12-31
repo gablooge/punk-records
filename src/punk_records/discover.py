@@ -6,6 +6,7 @@ import errno
 import fnmatch
 import functools
 import os
+import posixpath
 import stat
 import subprocess
 from pathlib import Path, PurePosixPath
@@ -97,6 +98,10 @@ UNREADABLE_LINK = "a link into a folder punk cannot read here; left as it is"
 MISSING_LINK = "a link into a folder that is not here (or a loop); left as it is"
 # a memory file punk cannot open (chmod 000, another owner), or a link to one: not deleted either (#86)
 UNREADABLE_FILE = "a file punk cannot read here; left as it is"
+# How many folder links deep scan follows inside a satellite (#95): enough for a linked folder holding
+# another, and a bound when many folders link to each other, which would otherwise be walked once per
+# order of the links.
+LINK_DEPTH = 3
 HELD = frozenset({UNREADABLE, UNREADABLE_LINK, MISSING_LINK, UNREADABLE_FILE})
 # a memory file punk can read but not write (chmod 444, another owner), or a folder it cannot write
 # into: restore leaves it, and restores the rest (#88). Save reads it as usual.
@@ -118,11 +123,35 @@ MAX_BYTES = 1_000_000
 # <CLAUDE_CONFIG_DIR or ~/.claude>/projects/<repo path, non-alphanumerics as "-">/memory/, keyed by
 # the repo's path on this machine. Stored as <satellite>/@claude-memory/<file>, so another machine
 # (or another checkout path) restores it into its own folder.
+# The same, compared without case: on macOS and Windows `.GIT` is `.git` (#95 review 3).
+_FORBIDDEN_FOLDED = {s.casefold() for s in FORBIDDEN_SEGMENTS}
+
 AUTO_MEMORY = "@claude-memory"
 
 # Global (dotfiles-style) symlinks are never followed into these directories.
 SENSITIVE_SEGMENTS = {".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".password-store",
                       "gcloud", ".netrc", ".git-credentials"}
+_SENSITIVE_FOLDED = {s.casefold() for s in SENSITIVE_SEGMENTS}
+
+# Folders punk never reads or writes through a link, whatever name the link has (#95 review 2): what
+# scan never walks into, version control data, and the sensitive folders above.
+# Version control data and sensitive folders are compared without case, since macOS and Windows file
+# systems usually ignore it and a link to `.GIT` reaches `.git` (#95 review 3). The build folders scan
+# prunes are compared by name, as scan does: `Build` is a folder like any other (review 4).
+GUARDED = _FORBIDDEN_FOLDED | _SENSITIVE_FOLDED
+
+
+def guarded(part: str) -> bool:
+    """True for a version control or sensitive folder name, in any case."""
+    return part.casefold() in GUARDED
+
+
+def shut_away(real: str, within: str, pruned: bool = True) -> bool:
+    """True if the real path `real`, inside `within`, goes through a guarded folder or (with `pruned`)
+    a folder scan prunes."""
+    return any(guarded(p) or pruned and p in PRUNE for p in Path(os.path.relpath(real, within)).parts)
+
+
 # ...and only to files that look like memories: these suffixes, or the link's own file name.
 FOLLOW_SUFFIXES = {".md", ".mdc", ".markdown", ".txt"}
 
@@ -177,14 +206,14 @@ def is_memory_path(rel: str, kind: str, config: dict | None = None) -> bool:
     """True if a relative POSIX path is a memory file for this satellite kind."""
     config = config or {}
     p = PurePosixPath(rel)
-    if p.is_absolute() or not p.parts or any(s in FORBIDDEN_SEGMENTS for s in p.parts):
+    if p.is_absolute() or not p.parts or any(s.casefold() in _FORBIDDEN_FOLDED for s in p.parts):
         return False
     if never_memory(rel, config):
         return False
     if kind != "global" and p.parts[0] == AUTO_MEMORY:
         return len(p.parts) > 1 and p.suffix == ".md"
     if kind != "global":
-        if any(s in PRUNE for s in p.parts[:-1]):
+        if any(s in PRUNE for s in p.parts[:-1]):  # by name: `Build/CLAUDE.md` is a memory (review 4)
             return False
         if p.name in BASENAMES:
             return True
@@ -230,19 +259,24 @@ class Scan(NamedTuple):
     links: dict  # {link relpath: target relpath}: symlinks between memory files, kept as links
     warnings: list  # [(relpath, reason)]: symlinked memories that are neither recorded nor followed
     followed: dict  # {link relpath: target relpath}: global dotfile links stored by content
-    # Global only: symlinked folders that lead where another synced path already goes (#63). Nothing
-    # under them is saved, restored or deleted on this machine; a machine with a real folder there
-    # syncs it as usual.
+    # Symlinked folders in HOME that lead where another synced path already goes (#63), and memories
+    # reached through a folder linked inside the satellite that are synced at their own path (#95).
+    # Nothing under them is saved, restored or deleted on this machine; a machine with a real folder
+    # there syncs it as usual.
     duplicate_links: frozenset = frozenset()
     # Linked folders scan saw and did not walk into (relative POSIX paths): it never follows a link
     # below where it starts. Save must not take the store's files behind one as deleted (#94).
     unwalked: frozenset = frozenset()
+    # Memories reached through a folder linked inside the satellite that are memories at their own
+    # path too: {path through the link: own path}. Save and restore sync each once, under the spelling
+    # the store already has, or at its own path (#95).
+    same: dict = {}
 
 
 def _followable(target: Path, trel: str, name: str) -> str:
     """Why a global link to a non-memory file inside $HOME may NOT be followed ("" if it may)."""
     parts = PurePosixPath(trel).parts
-    if any(p in FORBIDDEN_SEGMENTS or p in SENSITIVE_SEGMENTS for p in parts):
+    if any(p.casefold() in _FORBIDDEN_FOLDED | _SENSITIVE_FOLDED for p in parts):  # `.SSH` is `.ssh` on macOS
         return f"symlink points into {trel}; not followed"
     if target.stat().st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH):
         return f"symlink points to {trel}, which is executable; not followed"
@@ -282,10 +316,19 @@ def classify_link(root: Path, full: Path, kind: str, config: dict | None = None
     if not target.is_file():
         return None, None, "symlink does not point to a file; skipped"
     try:
-        if is_memory_path(trel, kind, config):
+        # recorded as the link spells it when that leads to the same file through a folder linked
+        # inside the satellite (#95), but every check is on the real path, so a folder linked to
+        # ~/.ssh never makes a file there a memory or a followed dotfile (review 1)
+        spelled = spelled_target(root, full, target)
+        if spelled and not is_memory_path(spelled, kind, config):
+            spelled = None
+        if spelled and any(guarded(p) or p in PRUNE for p in PurePosixPath(trel).parts):
+            spelled = None
+        if spelled or is_memory_path(trel, kind, config):
+            named = spelled or trel
             if not _is_text(target):
-                return None, None, f"symlink points to {trel}, which is binary or too large; skipped"
-            return "link", trel, ""
+                return None, None, f"symlink points to {named}, which is binary or too large; skipped"
+            return "link", named, ""
         if kind != "global":
             return None, None, f"symlink points to {trel}, which is not a memory file; skipped"
         why = _followable(target, trel, full.name)
@@ -294,12 +337,77 @@ def classify_link(root: Path, full: Path, kind: str, config: dict | None = None
     return (None, None, why) if why else ("follow", trel, "")
 
 
+def _same(a, b) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def spelled_target(root: Path, full: Path, target: Path) -> str | None:
+    """The root-relative path the symlink `full` names, when that path leads to the same file as
+    `target` (its real path) but is spelled through a folder linked inside the satellite, as restore
+    writes it (#95); None if it names an absolute path or leaves `root`."""
+    named = os.readlink(full)
+    rel = Path(full).relative_to(root).as_posix()
+    if os.path.isabs(named):  # from the folder on its way that is the root, however that is spelled
+        lex = next((Path(named).relative_to(up).as_posix() for up in Path(named).parents
+                    if _same(up, root)), "..")
+    else:
+        lex = posixpath.normpath(posixpath.join(posixpath.dirname(rel), named.replace(os.sep, "/")))
+    if lex == ".." or lex.startswith("../"):
+        return None
+    try:
+        return lex if os.path.samefile(Path(root) / lex, target) else None
+    except OSError:
+        return None
+
+
+def duplicate_of(root: Path, rel: str, kind: str, config: dict | None = None) -> str | None:
+    """For a memory reached through a folder linked inside the satellite, its path without links,
+    when that is a memory path too: the file is synced once, there, as #63 does for folders in HOME.
+    Under the link it is neither saved, deleted nor restored on this machine (#95). None otherwise."""
+    head, _, rest = rel.partition("/")
+    auto = head == AUTO_MEMORY and bool(rest)
+    base, sub = (auto_memory_dir(root), rest) if auto else (Path(root), rel)
+    p = PurePosixPath(sub)
+    try:
+        real = Path(os.path.realpath(base.joinpath(*p.parts[:-1]))).relative_to(os.path.realpath(base))
+    except (ValueError, OSError):
+        return None
+    real_rel = (PurePosixPath(real.as_posix()) / p.name).as_posix()
+    real_rel = f"{AUTO_MEMORY}/{real_rel}" if auto else real_rel
+    return real_rel if real_rel != rel and is_memory_path(real_rel, kind, config) else None
+
+
 def followed_target(root: Path, full: Path, config: dict | None = None) -> str | None:
     """The $HOME-relative target if `full` is a global dotfile link that may be written through."""
     if not full.is_symlink():
         return None
     mode, trel, _ = classify_link(root, full, "global", config)
     return trel if mode == "follow" else None
+
+
+def home_walked(home: Path, config: dict | None = None) -> list[str]:
+    """The folders scan walks in HOME (.claude/skills, .claude/commands, ..., and those the store's
+    `include` adds), as spelled."""
+    return [prefix for pat in _globs("global", config or {}) for prefix in [_static_prefix(pat)]
+            if prefix and prefix != pat]
+
+
+def home_link_roots(home: Path, config: dict | None = None) -> list[str]:
+    """Real paths of the folders scan walks in HOME."""
+    return [os.path.realpath(Path(home) / prefix) for prefix in home_walked(home, config)]
+
+
+def hidden_in_home(real: str, home: str, roots: list[str]) -> bool:
+    """True if `real`, a real path inside HOME, goes through a hidden folder or ~/Library and is under
+    no folder scan walks there. A folder link may lead to ~/code/skill, not into ~/.config, which
+    holds tokens (gh's hosts.yml) under names no list can cover (#95 review 2)."""
+    parts = Path(os.path.relpath(real, home)).parts
+    if not any(p.startswith(".") for p in parts) and [p.casefold() for p in parts[:1]] != ["library"]:
+        return False
+    return not any(real == r or real.startswith(r.rstrip(os.sep) + os.sep) for r in roots)
 
 
 def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
@@ -311,9 +419,31 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
     followed: dict[str, str] = {}
     warnings: set[tuple[str, str]] = set()
     unwalked: set[str] = set()
+    same: dict[str, str] = {}  # memories reached through a linked folder that are memories at their own path
+
+    home_roots = home_link_roots(root, config) if kind == "global" else []
+
+    def follow(link: str, within: str, chain: tuple) -> bool:
+        """True if scan walks the linked folder `link`: one that stays `within` the satellite (#95),
+        is no folder already on the way (a loop), and leads into no folder punk never reads (version
+        control data, a build or package folder, a sensitive folder, and in HOME a hidden folder
+        punk does not walk itself, such as ~/.config). One that leaves is not read;
+        save keeps the store's files behind it (#94)."""
+        real = os.path.realpath(link)
+        if not os.path.isdir(real) or not (real == within or real.startswith(within.rstrip(os.sep) + os.sep)):
+            return False
+        if any(real == c or c.startswith(real.rstrip(os.sep) + os.sep) for c in chain):
+            return False
+        if kind == "global" and hidden_in_home(real, within, home_roots):
+            return False
+        return not shut_away(real, within)
 
     def consider(full: Path) -> None:
         rel = full.relative_to(root).as_posix()
+        own = is_memory_path(rel, kind, config) and duplicate_of(root, rel, kind, config)
+        if own:
+            same[rel] = own
+            return
         if full.is_symlink():
             if is_memory_path(rel, kind, config):
                 mode, target, why = classify_link(root, full, kind, config)
@@ -358,16 +488,29 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
                 continue
             yield dirpath, dirnames, filenames
 
-    def walk(start: Path) -> None:
+    within = os.path.realpath(root)
+
+    def walk(start: Path, chain: tuple = (), depth: int = 0) -> None:
         # a project walks quietly: it may hold folders punk cannot read that hold no memories (a
         # database volume), and save and restore still list one that holds a synced file. HOME
         # does not: there the row is what keeps save from deleting a skill folder at 311 (#81)
         quiet = (lambda folder: None) if kind != "global" else None
+        chain = chain + (os.path.realpath(start),)
         for dirpath, dirnames, filenames in readable_walk(start, quiet):
             dirnames[:] = [d for d in dirnames if d not in PRUNE
                            and not (d == AUTO_MEMORY and Path(dirpath) == root)]
-            unwalked.update(_shown(root, Path(dirpath) / d) for d in dirnames
-                            if os.path.islink(os.path.join(dirpath, d)))
+            if depth:  # under a link: no folder punk never reads, whatever is above it
+                unwalked.update(_shown(root, Path(dirpath) / d) for d in dirnames if guarded(d) or d in PRUNE)
+                dirnames[:] = [d for d in dirnames if not (guarded(d) or d in PRUNE)]
+            for d in dirnames:
+                link = os.path.join(dirpath, d)
+                if not os.path.islink(link):
+                    continue
+                on_the_way = chain + (os.path.realpath(dirpath),)
+                if depth < LINK_DEPTH and follow(link, within, on_the_way):
+                    walk(Path(link), on_the_way, depth + 1)  # read under the link's path, as restore writes it (#95)
+                else:
+                    unwalked.add(_shown(root, Path(link)))
             for name in filenames:
                 consider(Path(dirpath) / name)
 
@@ -380,18 +523,36 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
 
         def auto_shown(folder: Path) -> None:
             warnings.add(("/".join((AUTO_MEMORY, *folder.relative_to(auto).parts)), UNREADABLE))
-        for dirpath, dirnames, filenames in readable_walk(auto, auto_shown) if not blocked and auto.is_dir() else ():
-            unwalked.update("/".join((AUTO_MEMORY, *(Path(dirpath) / d).relative_to(auto).parts))
-                            for d in dirnames if os.path.islink(os.path.join(dirpath, d)))
-            for name in filenames:
-                full = Path(dirpath) / name
-                rel = f"{AUTO_MEMORY}/{full.relative_to(auto).as_posix()}"
-                if not is_memory_path(rel, kind, config):
-                    continue
-                if full.is_symlink():
-                    warnings.add((rel, "symlink in Claude Code auto memory; skipped"))
-                elif full.is_file() and text(rel, full):
-                    found.add(rel)
+        def auto_walk(start: Path, chain: tuple = (), depth: int = 0) -> None:
+            chain = chain + (os.path.realpath(start),)
+            for dirpath, dirnames, filenames in readable_walk(start, auto_shown):
+                if depth:
+                    unwalked.update("/".join((AUTO_MEMORY, *(Path(dirpath) / d).relative_to(auto).parts))
+                                    for d in dirnames if guarded(d) or d in PRUNE)
+                    dirnames[:] = [d for d in dirnames if not (guarded(d) or d in PRUNE)]
+                for d in dirnames:
+                    link = os.path.join(dirpath, d)
+                    if not os.path.islink(link):
+                        continue
+                    on_the_way = chain + (os.path.realpath(dirpath),)
+                    if depth < LINK_DEPTH and follow(link, os.path.realpath(auto), on_the_way):
+                        auto_walk(Path(link), on_the_way, depth + 1)
+                    else:
+                        unwalked.add("/".join((AUTO_MEMORY, *Path(link).relative_to(auto).parts)))
+                for name in filenames:
+                    full = Path(dirpath) / name
+                    rel = f"{AUTO_MEMORY}/{full.relative_to(auto).as_posix()}"
+                    if not is_memory_path(rel, kind, config):
+                        continue
+                    own = duplicate_of(root, rel, kind, config)
+                    if own:
+                        same[rel] = own
+                    elif full.is_symlink():
+                        warnings.add((rel, "symlink in Claude Code auto memory; skipped"))
+                    elif full.is_file() and text(rel, full):
+                        found.add(rel)
+        if not blocked and auto.is_dir():
+            auto_walk(auto)
     else:
         roots, literals = set(), []
         for pat in _globs(kind, config):
@@ -435,9 +596,9 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
         for link in duplicates:
             warnings.add((link, _duplicate_note(root, link)))
         return Scan(sorted(found), dict(sorted(links.items())), sorted(warnings), dict(sorted(followed.items())),
-                    frozenset(duplicates), frozenset(unwalked))
+                    frozenset(duplicates), frozenset(unwalked), dict(sorted(same.items())))
     return Scan(sorted(found), dict(sorted(links.items())), sorted(warnings), dict(sorted(followed.items())),
-                unwalked=frozenset(unwalked))
+                frozenset(), frozenset(unwalked), dict(sorted(same.items())))
 
 
 def unreadable_folder(path: Path, start: Path, listed: Path | None = None) -> Path | None:

@@ -24,8 +24,23 @@ These guarantees must always hold. Breaking any of them is a vulnerability:
 1. **Writes stay inside memory paths.** `restore`, `append` (`punk remember`, MCP
    `append_memory`) and `sync` only write files that match the memory patterns, never a path with
    a `.git` or `..` segment, never outside the project (or `$HOME` for global memories), and never
-   through a symlink other than a followed dotfile link as documented in the README. A tampered
-   store, bundle or `punk.json` must not be able to plant git hooks, scripts or other files.
+   through a symlink other than a followed dotfile link or a linked folder that stays inside, as
+   documented in the README. A linked folder is never written through when it leads back to a
+   folder on its own path (a loop, also through other links) or lies more than 3 links deep. Below
+   a link inside a folder punk walks (a project, auto memory, a skill folder in `$HOME`, or a
+   folder below one added with `include`), no file is written whose real folder is, under any
+   name, `.git` or another version control folder or a sensitive folder (`.ssh`, `gcloud`, ...) in
+   any case, a build or package folder, or, in `$HOME`, a hidden folder punk does not walk itself
+   (`~/.config`) or `~/Library`. A folder in `$HOME` that is itself a link (`~/.claude`,
+   `~/.gemini`, or a folder named by `include`) is read wherever it leads in `$HOME`; global
+   memories are written through it except into version control and sensitive folders, and auto
+   memory under `~/.claude` is written wherever `~/.claude` leads (into
+   `projects/<key>/memory/` only), so a user who links `~/.claude` into `.git` or `.ssh` gets
+   auto memory written there. Restore checks the real folder a file lands in, not each link's own target: a
+   link into a refused folder that holds a second link leading elsewhere is written through, which
+   can lose files across machines
+   ([#102](https://github.com/gablooge/punk-records/issues/102)). A tampered store,
+   bundle or `punk.json` must not be able to plant git hooks, scripts or other files.
 2. **Recreated symlinks stay inside.** Links restored from the store only point from one memory
    file to another inside the same project.
 3. **Secrets are scanned before storage.** `save` and `append` check text for API keys, private
