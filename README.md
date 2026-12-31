@@ -464,16 +464,20 @@ punk --agent acme/support session end --project ~/agents/support     # save, the
 - **Linked folders inside are read through.** A folder linked to another folder in the same project
   (or auto memory folder, or `$HOME`), such as `.claude -> shared`, is read and restored under the
   link's path. A file reached both ways is synced once, under the path the store already has. Links
-  are followed at most 3 deep, and scan never follows one into `.git`, sensitive folders (in any
-  case: `.GIT` is `.git` on macOS), `node_modules` or other build folders, whatever the link is
-  called. In `$HOME` scan does not follow a link inside a folder punk walks (a skill folder, or one
-  added with `include`) into a hidden folder punk does not walk itself (`~/.config`) or into
-  `~/Library`; `~/.claude` itself may still link to `~/.dotfiles/claude`. Restore never writes a
-  file whose real folder is one of those. A folder linked out of the project, back to a folder on
-  its own path (a loop, also through other links), or more than 3 links deep is listed as blocked:
-  nothing is written through it, and its files in the store are kept. Restore checks the real
-  folder a file lands in, not where each link on the way leads, so a link into one of those folders
-  that holds a second link leading somewhere allowed is still written through
+  are followed at most 3 deep. A link is never followed into `.git` or a sensitive folder (in any
+  case: `.GIT` is `.git` on macOS), whatever it is called, and restore never writes a file whose
+  real folder is one. A link inside a folder punk walks (a project, auto memory, a skill folder in
+  `$HOME`, or a folder below one added with `include`) is also never followed into `node_modules`
+  or another build folder, and, in `$HOME`, into a hidden folder punk does not walk itself
+  (`~/.config`) or into `~/Library`; restore never writes a file whose real folder is one of those
+  through such a link. A folder in `$HOME` that is itself a link (`~/.claude`, `~/.gemini`, or a
+  folder named by `include`) is read wherever it leads in `$HOME`, so `~/.claude` may still link to
+  `~/.dotfiles/claude` or `~/src/build/claude`; only version control and sensitive folders are
+  refused there. A folder linked out of the project, back to a folder on its own path (a loop,
+  also through other links), or more than 3 links deep is listed as blocked: nothing is written
+  through it, and its files in the store are kept. Restore checks the real folder a file lands in,
+  not where each link on the way leads, so a link into one of those folders that holds a second
+  link leading somewhere allowed is still written through
   ([#102](https://github.com/gablooge/punk-records/issues/102)).
 - **Dotfiles work.** For global memories, a link such as `~/.claude/CLAUDE.md ->
   ~/dotfiles/claude/CLAUDE.md` is followed: the content is stored, and restores write through the

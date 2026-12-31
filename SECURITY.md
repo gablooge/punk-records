@@ -28,12 +28,15 @@ These guarantees must always hold. Breaking any of them is a vulnerability:
    documented in the README. A linked folder is never written through when it leads back to a
    folder on its own path (a loop, also through other links) or lies more than 3 links deep. Below
    a linked folder, no file is written whose real folder is, under any name, `.git` or another
-   version control folder or a sensitive folder (`.ssh`, `gcloud`, ...) in any case, a build or
-   package folder, or, for a link inside a folder punk walks in `$HOME` (a skill folder, or one
-   added with `include`), a hidden folder punk does not walk itself (`~/.config`) or `~/Library`.
-   Restore checks the real folder a file lands in, not each link's own target: a link into one of
-   those folders that holds a second link leading elsewhere is written through, which can lose
-   files across machines but writes nothing inside the refused folder
+   version control folder or a sensitive folder (`.ssh`, `gcloud`, ...) in any case. Below a link
+   inside a folder punk walks (a project, auto memory, a skill folder in `$HOME`, or a folder below
+   one added with `include`), no file is written whose real folder is a build or package folder
+   either, or, in `$HOME`, a hidden folder punk does not walk itself (`~/.config`) or `~/Library`.
+   A folder in `$HOME` that is itself a link (`~/.claude`, `~/.gemini`, or a folder named by
+   `include`) is written through wherever it leads in `$HOME`, build folders included, as scan
+   reads it there. Restore checks the real folder a file lands in, not each link's own target: a
+   link into a refused folder that holds a second link leading elsewhere is written through, which
+   can lose files across machines
    ([#102](https://github.com/gablooge/punk-records/issues/102)). A tampered store,
    bundle or `punk.json` must not be able to plant git hooks, scripts or other files.
 2. **Recreated symlinks stay inside.** Links restored from the store only point from one memory
