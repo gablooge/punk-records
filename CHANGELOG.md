@@ -20,14 +20,15 @@
   to `shared`) is synced once, under the spelling the store already has, or at its own path when the
   store has both or neither: the other spelling is neither saved, deleted nor restored on that
   machine, so a folder turned into a link keeps its record and another machine with a real folder
-  there keeps its own. Links are followed at most 3 deep. Scan never follows or reads a link into a
-  folder punk never reads, and restore never writes a file whose real folder is one, whatever the
-  link is called: `.git` and the other version control folders and sensitive folders such as
-  `.ssh` or `gcloud`, in any case (`.GIT` is `.git` on macOS), so a store change cannot reach a
-  project's hooks or config; and, for a link inside a folder punk walks, `node_modules` and the
-  other build folders scan skips, by name as before (`Build/CLAUDE.md` is still a memory). A HOME
-  folder that is itself a link (`~/.claude`, or a folder named by `include`) is read and written
-  wherever it leads in HOME apart from version control and sensitive folders, as before. In HOME
+  there keeps its own. Links are followed at most 3 deep. A link inside a folder punk walks is
+  never followed or read, and restore never writes a file through it, into a folder punk never
+  reads, whatever the link is called: `.git` and the other version control folders and sensitive
+  folders such as `.ssh` or `gcloud`, in any case (`.GIT` is `.git` on macOS), so a store change
+  cannot reach a project's hooks or config; and `node_modules` and the other build folders scan
+  skips, by name as before (`Build/CLAUDE.md` is still a memory). A HOME folder that is itself a
+  link (`~/.claude`, or a folder named by `include`) is read wherever it leads in HOME, as before;
+  restore now refuses global memories through it into version control and sensitive folders, and
+  still writes auto memory under `~/.claude` wherever `~/.claude` leads. In HOME
   a link inside a skill, command or agent folder (or one added with `include`) is not followed into
   a hidden folder punk does not walk itself (`~/.config`, which holds tokens) or into `~/Library`;
   one linked to `~/code/skill` is read in full, like any skill folder, and `~/.claude` linked to
