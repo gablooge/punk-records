@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- A store's `include` patterns can no longer make restore write a file that runs code. `punk.json`
+  syncs from the remote, so a tampered one (`"include": ["*"]`) could have restore write
+  `.claude/settings.json` (Claude Code hooks), `.envrc`, `.vscode/tasks.json`, a CI workflow,
+  `~/.zshrc`, `~/.gitconfig`, a LaunchAgent or `~/.ssh/authorized_keys` on every machine. `include`
+  now adds only `.md`, `.mdc`, `.markdown` and `.txt` files, and none in a sensitive folder or in a
+  `hooks`, `.husky`, `.githooks`, `.vscode`, `.devcontainer`, `.circleci`, `LaunchAgents`,
+  `LaunchDaemons`, `autostart` or `.github/workflows` folder, nor `requirements*.txt`,
+  `constraints*.txt` or `CMakeLists.txt`. Restore lists a store copy of such a file as blocked and
+  keeps it in the store; `punk scan` lists a local one the `include` names. If you included other
+  file types on purpose, they stop syncing; the built-in patterns (skill folders, rules) are
+  unchanged (#99)
+
 - `punk save` (and so `punk sync` and the session hooks) no longer removes files from the store when
   a folder on their path is a link to a folder outside the project (or outside HOME, for one below
   where punk looks, such as a skill folder), whether that folder is empty or not. It used to read

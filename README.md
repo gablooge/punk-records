@@ -56,7 +56,14 @@ Never captured, whatever the patterns: anything in a `.trash` folder (Claude Cod
 command and agent folders (`.env`, `.credentials.json`, ...), which are reported as skipped.
 
 Run `punk scan` to see what would be captured. To add your own patterns, put globs in `punk.json`
-inside the store (`{"include": ["docs/ai/*.md"], "exclude": []}`).
+inside the store (`{"include": ["docs/ai/*.md"], "exclude": []}`). Since `punk.json` syncs like any
+record, `include` can only add text memories: `.md`, `.mdc`, `.markdown` and `.txt` files, and none in a
+sensitive folder (`.ssh`, `.aws`, `gcloud`, ...), a `hooks`, `.husky`, `.githooks`, `.vscode`,
+`.devcontainer`, `.circleci`, `LaunchAgents`, `LaunchDaemons` or `autostart` folder, or
+`.github/workflows`, and no `requirements*.txt`, `constraints*.txt` or `CMakeLists.txt`. So a store
+cannot add `.claude/settings.json`, `.envrc`, `.vscode/tasks.json`, `~/.zshrc` or an SSH key. A file
+an `include` names but cannot add is listed by `punk scan` and not synced, and restore lists a store
+copy of one as blocked. The built-in patterns above are not limited this way.
 To leave Claude Code auto memory out, use `{"exclude": ["@claude-memory/*"]}`. `CLAUDE_CONFIG_DIR`
 is honoured; a custom `autoMemoryDirectory` setting is not read yet.
 

@@ -25,8 +25,11 @@ These guarantees must always hold. Breaking any of them is a vulnerability:
    `append_memory`) and `sync` only write files that match the memory patterns, never a path with
    a `.git` or `..` segment, never outside the project (or `$HOME` for global memories), and never
    through a symlink other than a followed dotfile link or a linked folder that stays inside, as
-   documented in the README. A linked folder is never written through when it leads back to a
-   folder on its own path (a loop, also through other links) or lies more than 3 links deep. Below
+   documented in the README. A store's `include` patterns (`punk.json` syncs from the remote) add
+   only `.md`, `.mdc`, `.markdown` and `.txt` files, none in a sensitive folder or a folder that
+   holds hooks, tasks, workflows or launch agents, as listed in the README. A linked folder is never
+   written through when it leads back to a folder on its own path (a loop, also through other
+   links) or lies more than 3 links deep. Below
    a link inside a folder punk walks (a project, auto memory, a skill folder in `$HOME`, or a
    folder below one added with `include`), no file is written whose real folder is, under any
    name, `.git` or another version control folder or a sensitive folder (`.ssh`, `gcloud`, ...) in

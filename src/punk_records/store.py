@@ -37,6 +37,7 @@ from .discover import (
     AUTO_MEMORY,
     DANGLING_LINK,
     HELD,
+    INCLUDE_REFUSED,
     LINK_DEPTH,
     PRUNE,
     UNREADABLE,
@@ -50,6 +51,7 @@ from .discover import (
     hidden_in_home,
     home_link_roots,
     home_walked,
+    include_refused,
     is_memory_path,
     local_path,
     never_memory,
@@ -1202,7 +1204,9 @@ class Store:
             stored_links = self._links(sid)
             for rel in recfiles:
                 if not is_memory_path(rel, kind, cfg):
-                    actions.append(Action("blocked", sid, rel, "not a memory path; refusing to write it"))
+                    why = (INCLUDE_REFUSED if include_refused(rel, kind, cfg)
+                           else "not a memory path; refusing to write it")
+                    actions.append(Action("blocked", sid, rel, why))
                     continue
                 if _skip_linked(root, rel, sid, skipped, actions, shut=shut, config=cfg):
                     continue  # writing through it would crash or leave the satellite
