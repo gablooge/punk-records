@@ -952,6 +952,8 @@ class Store:
                     synced[rel] = {"local": loc, "record": sha(out)}
             found_set = set(found)
             for rel in sorted(set(synced) - found_set - away):  # away: not here right now (#78)
+                if include_refused(rel, kind, cfg):  # synced by an older punk's include: kept, not
+                    continue                         # deleted, as on a machine not upgraded (#99)
                 if under(rel, dup):  # a link here (or #95's other spelling); another machine may have it for real
                     if not dry_run:
                         del synced[rel]

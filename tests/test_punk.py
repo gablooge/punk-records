@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from punk_records import cli, secrets  # noqa: E402
+from punk_records import discover as discover_mod  # noqa: E402
 from punk_records.discover import (  # noqa: E402
     AUTO_MEMORY,
     DANGLING_LINK,
@@ -229,7 +230,9 @@ class TestDiscovery(Base):
         self.assertFalse(is_memory_path(".idea/notes.md", "project", everything))  # a build folder, as before
         for rel in (".zshrc", ".bashrc", ".profile", ".gitconfig", ".ssh/authorized_keys", ".ssh/notes.md",
                     "Library/LaunchAgents/evil.plist", "Library/LaunchAgents/notes.md",
-                    ".config/autostart/x.desktop", ".claude/settings.json", ".gemini/settings.json"):
+                    ".config/autostart/x.desktop", ".claude/settings.json", ".gemini/settings.json",
+                    ".bashrc.d/notes.md", ".profile.d/z.txt", ".zshrc.d/a.md", ".config/fish/conf.d/x.md",
+                    "dev-requirements.txt", "requirements/base.txt", ".idea/notes.md"):
             self.assertFalse(is_memory_path(rel, "global", everything), rel)
         for rel in ("docs/ai/x.md", "notes/y.txt", "notes/Z.MD", "docs/x.mdc", "a.markdown", ".notes/n.md"):
             self.assertTrue(is_memory_path(rel, "project", everything), rel)
@@ -2059,7 +2062,7 @@ class TestSync(Base):
         planted = {sid: [".claude/settings.json", ".envrc", ".vscode/tasks.json", ".github/workflows/ci.yml",
                          ".github/workflows/notes.md", ".husky/pre-commit", "requirements.txt"],
                    "global": [".zshrc", ".gitconfig", ".ssh/authorized_keys", "Library/LaunchAgents/x.plist",
-                              ".claude/settings.json"]}
+                              ".claude/settings.json", ".bashrc.d/notes.md", ".profile.d/z.txt"]}
         for s, rels in planted.items():
             for rel in rels + (["notes/ok.md"] if s == sid else []):
                 (b.records / s / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -2080,7 +2083,46 @@ class TestSync(Base):
         self.assertTrue(all((a.records / s / r).is_file() for s, rels in planted.items() for r in rels))
         # a file the store's include names here is listed, not synced
         (app / ".envrc").write_text("export X=1\n")
-        self.assertIn(".envrc", dict(scan(app, "project", a.config()).warnings))
+        (app / "logo.png").write_bytes(b"\x89PNG\r\n\x00\x00")  # not text: never a memory, no word about it
+        warned = dict(scan(app, "project", a.config()).warnings)
+        self.assertIn(".envrc", warned)
+        self.assertNotIn("logo.png", warned)
+
+    def test_an_upgrade_keeps_what_an_older_include_synced(self):
+        """#99 review 1: a file a store's include synced before this version (`docs/config.json`) is
+        kept in the store by an upgraded machine's save, not taken as deleted, so a machine still on
+        the older punk keeps its copy through `restore --prune`, and so does the upgraded one."""
+        remote = self.tmp / "remote.git"
+        git("init", "-q", "--bare", str(remote), cwd=self.tmp)
+        older = unittest.mock.patch.object(discover_mod, "include_allows", lambda rel: True)
+        with older:
+            a = Store(self.tmp / "a")
+            a.init(machine="a", track_global=False)
+            a.git("remote", "add", "origin", str(remote))
+            (a.root / "punk.json").write_text(json.dumps({"include": ["docs/*.json"], "exclude": []}))
+            app_a = self.project("app_a")
+            (app_a / "docs").mkdir()
+            (app_a / "docs/config.json").write_text('{"k": 1}\n')
+            sid = a.track(app_a)
+            a.sync()
+            b = Store(self.tmp / "b")
+            b.init(remote=str(remote), machine="b", track_global=False)
+            app_b = self.project("app_b")
+            b.track(app_b)
+            b.sync()
+            self.assertTrue((app_b / "docs/config.json").is_file())
+        # B upgrades: its sync keeps the record and the file, and lists the store copy as blocked
+        rows = [(x.kind, x.rel) for x in b.sync() if x.rel == "docs/config.json"]
+        self.assertEqual(rows, [("skipped", "docs/config.json"), ("blocked", "docs/config.json")])
+        self.assertTrue((b.records / sid / "docs/config.json").is_file())
+        self.assertIn("docs/config.json", dict(scan(app_b, "project", b.config()).warnings))
+        with older:  # A is still on the older punk
+            self.assertEqual([x for x in a.sync() if x.kind in ("delete", "stale")], [])
+            self.assertEqual([x for x in a.restore(prune=True) if x.kind == "delete"], [])
+        self.assertTrue((app_a / "docs/config.json").is_file())
+        self.assertEqual([x for x in b.restore(prune=True) if x.kind == "delete"], [])
+        self.assertTrue((app_b / "docs/config.json").is_file())
+        self.assertEqual([x for x in b.sync() if x.kind == "delete"], [])
 
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_claude_linked_into_a_hidden_dotfiles_folder_still_restores(self):

@@ -198,9 +198,11 @@ def _globs(kind: str, config: dict) -> list[str]:
 # `.ssh/authorized_keys`. `include` adds text memories only, and none in a folder that holds such files.
 INCLUDE_SUFFIXES = {".md", ".mdc", ".markdown", ".txt"}
 # compared without case, as folder names usually are on macOS and Windows
+# and any folder named `*.d` (`~/.bashrc.d`, `~/.profile.d`, `conf.d`), whose files shells and
+# services source whatever their suffix
 CODE_FOLDERS = {".vscode", ".idea", ".husky", ".githooks", "hooks", ".devcontainer", ".circleci",
-                "launchagents", "launchdaemons", "autostart"}
-CODE_FILES = ("requirements*.txt", "constraints*.txt", "cmakelists.txt")  # read by pip and cmake
+                "launchagents", "launchdaemons", "autostart", "requirements"}
+CODE_FILES = ("*requirements*.txt", "*constraints*.txt", "cmakelists.txt")  # read by pip and cmake
 INCLUDE_REFUSED = ("only text memories (.md, .mdc, .markdown, .txt) outside folders that run code "
                    "may be added with include; refusing to write it")
 
@@ -215,7 +217,7 @@ def include_allows(rel: str) -> bool:
     folders = [s.casefold() for s in p.parts[:-1]]
     if p.suffix.casefold() not in INCLUDE_SUFFIXES:
         return False
-    if any(f in _SENSITIVE_FOLDED or f in CODE_FOLDERS for f in folders):
+    if any(f in _SENSITIVE_FOLDED or f in CODE_FOLDERS or f.endswith(".d") for f in folders):
         return False
     if any(a == ".github" and b == "workflows" for a, b in zip(folders, folders[1:])):
         return False
@@ -498,7 +500,7 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
             return
         if full.is_file() and is_memory_path(rel, kind, config) and text(rel, full):
             found.add(rel)
-        elif full.is_file() and include_refused(rel, kind, config) and not never_memory(rel, config):
+        elif full.is_file() and include_refused(rel, kind, config) and text(rel, full):
             warnings.add((rel, INCLUDE_SKIPPED))  # the store's include names it, but it is not synced (#99)
         elif (full.is_file() and full.name not in QUIET_DOTFILES and _tool_dotfile(PurePosixPath(rel).parts)
               and TRASH not in rel.split("/")
