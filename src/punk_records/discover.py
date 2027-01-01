@@ -192,6 +192,44 @@ def _globs(kind: str, config: dict) -> list[str]:
     return base + list(config.get("include", []))
 
 
+# What a store's `include` may add (#99). punk.json comes from the remote like any record, so its
+# patterns must not make restore write a file that a shell, an agent, an editor, git or CI runs or
+# loads: `.claude/settings.json` (hooks), `.envrc`, `.vscode/tasks.json`, `~/.zshrc`, `~/.gitconfig`,
+# `.ssh/authorized_keys`. `include` adds text memories only, and none in a folder that holds such files.
+INCLUDE_SUFFIXES = {".md", ".mdc", ".markdown", ".txt"}
+# compared without case, as folder names usually are on macOS and Windows
+# and any folder named `*.d` (`~/.bashrc.d`, `~/.profile.d`, `conf.d`), whose files shells and
+# services source whatever their suffix
+CODE_FOLDERS = {".vscode", ".idea", ".husky", ".githooks", "hooks", ".devcontainer", ".circleci",
+                "launchagents", "launchdaemons", "autostart", "requirements"}
+CODE_FILES = ("*requirements*.txt", "*constraints*.txt", "cmakelists.txt")  # read by pip and cmake
+INCLUDE_REFUSED = ("only text memories (.md, .mdc, .markdown, .txt) outside folders that run code "
+                   "may be added with include; refusing to write it")
+
+
+INCLUDE_SKIPPED = ("named by the store's include, but include adds only text memories (.md, .mdc, "
+                   ".markdown, .txt) outside folders that run code; not synced")
+
+
+def include_allows(rel: str) -> bool:
+    """True if a store's `include` may make `rel` a memory path (#99)."""
+    p = PurePosixPath(rel)
+    folders = [s.casefold() for s in p.parts[:-1]]
+    if p.suffix.casefold() not in INCLUDE_SUFFIXES:
+        return False
+    if any(f in _SENSITIVE_FOLDED or f in CODE_FOLDERS or f.endswith(".d") for f in folders):
+        return False
+    if any(a == ".github" and b == "workflows" for a, b in zip(folders, folders[1:])):
+        return False
+    return not any(fnmatch.fnmatchcase(p.name.casefold(), n) for n in CODE_FILES)
+
+
+def include_refused(rel: str, kind: str, config: dict | None = None) -> bool:
+    """True if only the store's `include` would make `rel` a memory path, and it may not (#99)."""
+    return (not include_allows(rel) and not is_memory_path(rel, kind, config)
+            and is_memory_path(rel, kind, config, any_include=True))
+
+
 def never_memory(rel: str, config: dict | None = None) -> bool:
     """Excluded whatever the patterns: a backup, anything in a trash folder, or the store's own
     `exclude`. Unlike "not matched by a pattern", these are safe reasons to drop a file from the store,
@@ -202,8 +240,9 @@ def never_memory(rel: str, config: dict | None = None) -> bool:
     return any(fnmatch.fnmatch(rel, pat) for pat in (config or {}).get("exclude", []))
 
 
-def is_memory_path(rel: str, kind: str, config: dict | None = None) -> bool:
-    """True if a relative POSIX path is a memory file for this satellite kind."""
+def is_memory_path(rel: str, kind: str, config: dict | None = None, *, any_include: bool = False) -> bool:
+    """True if a relative POSIX path is a memory file for this satellite kind. `any_include` lifts the
+    limit on what `include` may add, for `include_refused` only."""
     config = config or {}
     p = PurePosixPath(rel)
     if p.is_absolute() or not p.parts or any(s.casefold() in _FORBIDDEN_FOLDED for s in p.parts):
@@ -217,7 +256,11 @@ def is_memory_path(rel: str, kind: str, config: dict | None = None) -> bool:
             return False
         if p.name in BASENAMES:
             return True
-    return any(fnmatch.fnmatch(rel, pat) for pat in _globs(kind, config))
+    base = GLOBAL_GLOBS if kind == "global" else PROJECT_GLOBS
+    if any(fnmatch.fnmatch(rel, pat) for pat in base):
+        return True
+    return (any_include or include_allows(rel)) and any(fnmatch.fnmatch(rel, pat)
+                                                        for pat in config.get("include", []))
 
 
 def _is_text(path: Path) -> bool:
@@ -457,6 +500,8 @@ def scan(root: Path, kind: str = "project", config: dict | None = None) -> Scan:
             return
         if full.is_file() and is_memory_path(rel, kind, config) and text(rel, full):
             found.add(rel)
+        elif full.is_file() and include_refused(rel, kind, config) and text(rel, full):
+            warnings.add((rel, INCLUDE_SKIPPED))  # the store's include names it, but it is not synced (#99)
         elif (full.is_file() and full.name not in QUIET_DOTFILES and _tool_dotfile(PurePosixPath(rel).parts)
               and TRASH not in rel.split("/")
               and any(fnmatch.fnmatch(rel, pat) for pat in _globs(kind, config))  # would sync otherwise
